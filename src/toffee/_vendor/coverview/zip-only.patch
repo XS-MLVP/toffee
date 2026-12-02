@@ -1,0 +1,53 @@
+--- a/src/store.js
++++ b/src/store.js
+@@ -2,3 +2,2 @@
+ import { BlobReader, ZipReader, Uint8ArrayWriter } from "@zip.js/zip.js";
+-import { XzReadableStream } from 'xz-decompress';
+ import { Record, parseInfo, parseDesc, unifySourcePath, parseTable, applyDatCoverage } from './parse';
+@@ -708,9 +707,4 @@
+ // takes a ReadableStream - a response.body or file.stream() - and decompresses it
+-export async function decompress(archive, extension="zip") {
+-  let blob = null;
+-  if (extension == "xz") {
+-    blob = new Response(new XzReadableStream(archive)).blob();
+-  } else {
+-    blob = new Response(archive).blob();
+-  }
++export async function decompress(archive) {
++  const blob = new Response(archive).blob();
+   const zipFileReader = new BlobReader(await blob);
+--- a/src/components/All.vue
++++ b/src/components/All.vue
+@@ -36,5 +36,4 @@
+     }
+-    const ext = url.split('.').pop();
+     const fetchedFiles = await fetch(url).then(res => res.body);
+-    const unzipped = await decompress(fetchedFiles, ext);
++    const unzipped = await decompress(fetchedFiles);
+     originalFiles = unzipped;
+--- a/src/components/Header.vue
++++ b/src/components/Header.vue
+@@ -66,4 +66,4 @@
+ 
+-  if (ext === 'zip' || ext == 'xz') {
+-    await loadData(await decompress(file.stream(), ext), true)
++  if (ext === 'zip') {
++    await loadData(await decompress(file.stream()), true)
+   } else {
+@@ -113,3 +113,3 @@
+             <img src="../assets/upload.svg" alt="upload">
+-            <input type="file" id="fileInput" accept=".xz, .zip, .info" @change="onFileUpload($event)">
++            <input type="file" id="fileInput" accept=".zip, .info" @change="onFileUpload($event)">
+           </label>
+--- a/src/components/LandingPage.vue
++++ b/src/components/LandingPage.vue
+@@ -50,3 +50,3 @@
+                 <h3>Drag & drop your file</h3>
+-                <p>Upload .xz, .zip, or .info files</p>
++                <p>Upload .zip or .info files</p>
+             </div>
+@@ -63,3 +63,3 @@
+                 Browse files
+-                <input type="file" id="fileInput" accept=".xz, .zip, .info" style="display: none;">
++                <input type="file" id="fileInput" accept=".zip, .info" style="display: none;">
+             </label>

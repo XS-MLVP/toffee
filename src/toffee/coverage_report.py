@@ -1,10 +1,4 @@
-"""Unified functional and simulator code-coverage HTML reports.
-
-The code-coverage boundary is LCOV rather than a simulator-specific database.
-Verilator can emit LCOV with ``verilator_coverage --write-info``; other
-simulators can use their corresponding LCOV exporter without changing the
-report renderer.
-"""
+"""Render Toffee functional coverage, RTL summaries, and LCOV source views."""
 
 from __future__ import annotations
 
@@ -12,14 +6,15 @@ import argparse
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
-import os
 from pathlib import Path
 import re
 import shutil
-import subprocess
 from typing import Any, Iterable, Mapping, Sequence
 
 from .coverage import CoverageDatabase
+from .coverage import rtl as rtl_data
+from .coverage import _report_navigation as navigation
+from .coverage.rtl import _coverview
 
 
 REPORT_SCHEMA_VERSION = 1
@@ -49,6 +44,10 @@ def parse_lcov(path: str | Path, *, name: str | None = None) -> dict[str, Any]:
     """Parse an LCOV tracefile into the report's simulator-neutral model."""
 
     source = Path(path)
+    return _summarize_lcov(source, _read_lcov(source), name=name)
+
+
+def _read_lcov(source: Path) -> dict[str, dict[str, Any]]:
     files: dict[str, dict[str, Any]] = {}
     current: dict[str, Any] | None = None
     for raw in source.read_text(encoding="utf-8").splitlines():
@@ -63,7 +62,12 @@ def parse_lcov(path: str | Path, *, name: str | None = None) -> dict[str, Any]:
             fields = line[3:].split(",")
             if len(fields) < 2:
                 raise ValueError(f"malformed LCOV DA record in {source}: {raw!r}")
-            line_number, count = int(fields[0]), int(fields[1])
+            try:
+                line_number, count = int(fields[0]), int(fields[1])
+                if line_number <= 0 or count < 0:
+                    raise ValueError
+            except ValueError:
+                raise ValueError(f"malformed LCOV DA record in {source}: {raw!r}") from None
             current["lines"][line_number] = current["lines"].get(line_number, 0) + count
         elif current is not None and line.startswith("LF:"):
             current["reported_found"] += int(line[3:])
@@ -74,7 +78,10 @@ def parse_lcov(path: str | Path, *, name: str | None = None) -> dict[str, Any]:
 
     if not files:
         raise ValueError(f"LCOV tracefile contains no source records: {source}")
+    return files
 
+
+def _summarize_lcov(source: Path, files: Mapping[str, Mapping[str, Any]], *, name: str | None) -> dict[str, Any]:
     normalized: list[dict[str, Any]] = []
     total_found = total_hit = 0
     for filename, record in sorted(files.items()):
@@ -127,11 +134,15 @@ def build_unified_coverage_model(
     *,
     functional: Mapping[str, Any] | None,
     line_coverage: Sequence[Mapping[str, Any]],
+    rtl_coverage: Sequence[Mapping[str, Any]] = (),
+    native_reports: Mapping[str, str] | None = None,
+    native_viewers: Mapping[str, str] | None = None,
     title: str = "Unified Coverage Report",
     generated_at: str | None = None,
 ) -> dict[str, Any]:
     """Build the stable, renderer-independent unified report model."""
 
+    links = navigation.native_links(native_reports, native_viewers)
     return {
         "format": "xreactor-unified-coverage",
         "version": REPORT_SCHEMA_VERSION,
@@ -141,6 +152,8 @@ def build_unified_coverage_model(
         # holes and has no verification-methodology meaning.
         "functional": None if functional is None else dict(functional),
         "line_coverage": [dict(item) for item in line_coverage],
+        **({"rtl_coverage": [dict(item) for item in rtl_coverage]} if rtl_coverage else {}),
+        **({"native_links": links} if links else {}),
     }
 
 
@@ -157,14 +170,36 @@ def render_unified_coverage_html(
         if template is None
         else Path(template)
     )
+    destination = Path(output)
+    if destination.resolve() == template_path.resolve() or (
+        destination.exists() and template_path.exists() and destination.samefile(template_path)
+    ):
+        raise ValueError("report output cannot replace the HTML template")
     document = template_path.read_text(encoding="utf-8")
     title = str(model.get("title", "Unified Coverage Report"))
-    payload = json.dumps(model, ensure_ascii=False, separators=(",", ":"))
-    # Prevent user-controlled names from terminating the JSON script element.
-    payload = payload.replace("<", "\\u003c").replace(">", "\\u003e")
-    document = document.replace("@@TITLE@@", _escape_html(title))
-    document = document.replace("@@REPORT_JSON@@", payload)
-    destination = Path(output)
+    payload = navigation.script_json(model)
+    templates = Path(__file__).with_name("templates")
+    functional = model.get("functional")
+    rtl = model.get("rtl_coverage", ())
+    line = model.get("line_coverage", ())
+    links = model.get("native_links", {})
+    links = navigation.native_links(*({sim: row[kind] for sim, row in links.items() if kind in row}
+                                      for kind in ("report", "viewer")))
+    group_ids = {row["instance"]: f"#group-{index}" for index, row in enumerate(
+        functional["groups"] if functional else ())}
+    replacements = {"TITLE": _escape_html(title), "REPORT_JSON": payload,
+                    "PAGE_SIZE": str(navigation.PAGE_SIZE),
+                    "GENERATED": _escape_html(str(model.get("generated_at", ""))),
+                    "RTL_SUMMARY": navigation.native_section(rtl, links, prefix="") + _rtl_summary(rtl),
+                    "LCOV_SUMMARY": _single_lcov(line),
+                    "OVERVIEW": navigation.overview(functional, line, rtl, links, site=False),
+                    "FUNCTIONAL_INDEX": navigation.group_directory(functional, group_ids.__getitem__),
+                    "SITE_CSS": (templates / "coverage_site.css").read_text(encoding="utf-8"),
+                    "NAV_CSS": (templates / "coverage_navigation.css").read_text(encoding="utf-8"),
+                    "INTERACTION": (templates / "coverage_interaction.js").read_text(encoding="utf-8"),
+                    "SINGLE_SCRIPT": (templates / "coverage_single.js").read_text(encoding="utf-8")}
+    document = re.sub(r"@@(" + "|".join(replacements) + r")@@",
+                      lambda match: replacements[match[1]], document)
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(document, encoding="utf-8")
     return destination
@@ -174,6 +209,9 @@ def generate_unified_coverage_report(
     *,
     functional_paths: Sequence[str | Path] = (),
     line_coverage: Sequence[tuple[str, str | Path]] = (),
+    rtl_coverage: Sequence[Mapping[str, Any]] = (),
+    native_reports: Mapping[str, str] | None = None,
+    native_viewers: Mapping[str, str] | None = None,
     output: str | Path,
     title: str = "Unified Coverage Report",
     template: str | Path | None = None,
@@ -182,11 +220,14 @@ def generate_unified_coverage_report(
 
     functional = load_functional_coverage(functional_paths)
     line_reports = [parse_lcov(path, name=name) for name, path in line_coverage]
-    if functional is None and not line_reports:
-        raise ValueError("at least one functional or line-coverage input is required")
+    if functional is None and not line_reports and not rtl_coverage and not (native_reports or native_viewers):
+        raise ValueError("at least one functional or line-coverage input, or an RTL summary, is required")
     model = build_unified_coverage_model(
         functional=functional,
         line_coverage=line_reports,
+        rtl_coverage=rtl_coverage,
+        native_reports=native_reports,
+        native_viewers=native_viewers,
         title=title,
     )
     return render_unified_coverage_html(model, output, template=template)
@@ -210,42 +251,24 @@ def _prepare_site(directory: Path) -> None:
     marker.write_text("toffee unified coverage site v1\n", encoding="utf-8")
 
 
-def _site_page(title: str, body: str, *, root_prefix: str) -> str:
+def _site_page(title: str, body: str, *, root_prefix: str, section: str) -> str:
     escaped = _escape_html(title)
+    links = "".join(f'<a href="{root_prefix}{path}"' + (' aria-current="page"' if key == section else '')
+                    + f'>{label}</a>' for key, path, label in (
+                        ("overview", "index.html", "Overview"), ("functional", "functional/index.html", "Functional"),
+                        ("rtl", "line/index.html", "RTL &amp; line")))
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{escaped}</title><link rel="stylesheet" href="{root_prefix}assets/site.css">
-</head><body><header><nav>
-<a href="{root_prefix}index.html">Overview</a>
-<a href="{root_prefix}functional/index.html">Functional</a>
-<a href="{root_prefix}line/index.html">RTL line</a>
-</nav></header><main><h1>{escaped}</h1>{body}</main></body></html>\n"""
+<script defer src="{root_prefix}assets/interaction.js"></script>
+</head><body data-coverage-page-size="{navigation.PAGE_SIZE}"><header><nav aria-label="Coverage sections">{links}</nav></header>
+<main><h1>{escaped}</h1>{body}</main></body></html>\n"""
 
 
-def _write_site_page(path: Path, title: str, body: str, *, root_prefix: str) -> None:
+def _write_site_page(path: Path, title: str, body: str, *, root_prefix: str, section: str = "functional") -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(_site_page(title, body, root_prefix=root_prefix), encoding="utf-8")
-
-
-def _inject_genhtml_backlinks(provider_dir: Path, site_root: Path) -> None:
-    """Add a route back into the unified report to every genhtml page."""
-
-    overview = site_root / "index.html"
-    for page in provider_dir.rglob("*.html"):
-        relative = os.path.relpath(overview, page.parent).replace(os.sep, "/")
-        banner = (
-            '<div style="background:#18243e;color:#e8edf7;padding:8px 14px;'
-            'font:14px system-ui,sans-serif;border-bottom:1px solid #405070">'
-            f'<a style="color:#8dc6ff" href="{_escape_html(relative)}">'
-            "← Unified coverage overview</a></div>"
-        )
-        document = page.read_text(encoding="utf-8")
-        if "<body>" in document and "Unified coverage overview" not in document:
-            page.write_text(
-                document.replace("<body>", f"<body>{banner}", 1),
-                encoding="utf-8",
-            )
+    path.write_text(_site_page(title, body, root_prefix=root_prefix, section=section), encoding="utf-8")
 
 
 def _bar(value: float) -> str:
@@ -269,6 +292,7 @@ def _functional_group_page(group: Mapping[str, Any]) -> str:
     schema = group["schema"]
     description = schema.get("description", "")
     parts = [
+        '<p><a href="../../index.html">← All covergroups</a></p>',
         (
             f'<p class="description">{_escape_html(description)}</p>'
             if description
@@ -277,10 +301,12 @@ def _functional_group_page(group: Mapping[str, Any]) -> str:
         '<div class="grid">',
         _metric("Coverage", f"{group['coverage']:.2f}%", f"goal {group['goal']:.2f}%", group["coverage"]),
         _metric("Samples", str(group["samples"]), f"gated {group['gated']}"),
-        _metric("Schema digest", group["schema_digest"][:12], schema["name"]),
-        _metric("Sampling", group.get("sampling_backend", "manual"),
-                group.get("sampling_fallback") or ""),
+        _metric("Bins below threshold", str(navigation.group_gaps(group)), "Normal bins only"),
         "</div>",
+        '<details><summary>Collection details</summary>'
+        f'<p>Sampling: {_escape_html(group.get("sampling_backend", "manual"))}</p>'
+        f'<p>{_escape_html(group.get("sampling_fallback") or "")}</p>'
+        f'<p>Schema digest: <code>{_escape_html(group["schema_digest"])}</code></p></details>',
         '<p class="muted">Select a point or cross to inspect bins, matchers, thresholds and diagnostics.</p>',
     ]
     state = "accepted" if group["covered"] else "not accepted"
@@ -318,24 +344,29 @@ def _functional_group_page(group: Mapping[str, Any]) -> str:
             item["name"]: item
             for item in schema["points" if directory == "points" else "crosses"]
         }
-        parts.append(f"<h2>{heading}</h2>")
-        parts.append(
-            '<table><thead><tr><th>Name</th><th>Meaning</th><th>Coverage</th><th>Samples</th>'
-            '<th>Gated</th><th>Ignored</th><th>Unmatched</th><th>Unknown</th></tr></thead><tbody>'
-        )
+        kind = "point" if directory == "points" else "cross"
+        entries = []
         for item in items:
-            state = "good" if item["coverage"] + 1e-12 >= item["goal"] else "bad"
+            gaps, illegal = navigation.item_attention(item, definitions[item["name"]], kind)
+            entries.append((item, gaps, illegal, bool(gaps) or illegal or not item["goal_met"]))
+        entries.sort(key=lambda row: (not row[3], not row[2], -row[1], row[0]["name"]))
+        parts.append(f"<h2>{heading}</h2>")
+        if not entries:
+            parts.append('<p class="muted">No entries.</p>')
+            continue
+        rows = []
+        for item, gaps, illegal, attention in entries:
+            state = "good" if item["goal_met"] else "bad"
             href = f'{directory}/{_site_slug(item["name"])}.html'
             meaning = definitions[item["name"]].get("description", "")
-            parts.append(
-                f'<tr><td><a href="{href}">{_escape_html(item["name"])}</a></td>'
+            status = "Illegal hits" if illegal else "Goal not met" if not item["goal_met"] else "Goal met"
+            rows.append(("gap" if attention else "", f'{item["name"]} {meaning} {status}',
+                f'<th scope="row"><a href="{href}">{_escape_html(item["name"])}</a></th>'
                 f'<td>{_escape_html(meaning) if meaning else "—"}</td>'
-                f'<td class="{state}">{item["coverage"]:.2f}%</td>'
-                f'<td>{item["samples"]}</td><td>{item["gated"]}</td>'
-                f'<td>{item["ignored"]}</td><td>{item["unmatched"]}</td>'
-                f'<td>{item.get("unknown", 0)}</td></tr>'
-            )
-        parts.append("</tbody></table>")
+                f'<td class="{state}">{item["coverage"]:.2f}% / {item["goal"]:.2f}%</td>'
+                f'<td>{gaps}</td><td>{status}</td>'))
+        parts.append(navigation.paged_table(f"Search {heading.lower()}",
+                     ("Name", "Meaning", "Coverage / goal", "Bins below threshold", "Status"), rows, key=directory))
     return "".join(parts)
 
 
@@ -361,32 +392,28 @@ def _functional_item_page(
                 f"unmatched · ignored {item['ignored']} · unknown {item.get('unknown', 0)}"),
         "</div>",
     ]
-    if kind == "point":
-        rows = [
-            (
-                bin_["name"],
-                "excluded" if bin_["name"] in item.get("excluded_bins", {}) else bin_["kind"],
-                item["counts"].get(bin_["name"], 0),
-                bin_["at_least"],
-                json.dumps(bin_["matcher"], ensure_ascii=False, sort_keys=True),
-                bin_["name"],
-            )
-            for bin_ in definition["bins"]
-        ]
-    else:
-        at_least = definition["at_least"]
-        rows = [(bin_["label"], bin_["kind"], item["counts"][bin_["id"]], at_least,
-                 json.dumps(bin_["tuple"], ensure_ascii=False), bin_["id"])
-                for bin_ in item.get("bins", ())]
-    parts.append(
-        '<table><thead><tr><th>Bin</th><th>Kind</th><th>Hits</th>'
-        '<th>at_least</th><th>Status</th><th>Matcher / definition</th><th>Run evidence</th></tr></thead><tbody>'
-    )
-    for name, bin_kind, count, at_least, description, identity in rows:
+    def bin_filter(row):
+        _, category, hits, threshold, _, _ = row
+        if category == "illegal" and hits:
+            return "illegal"
+        if category == "normal" and hits < threshold:
+            return "partial" if hits else "zero"
+        return ""
+
+    entries = sorted(navigation.functional_bins(item, definition, kind),
+                     key=lambda row: (not bin_filter(row), bin_filter(row) != "illegal", row[0]))
+    rows = []
+    for row in entries:
+        name, bin_kind, count, at_least, description, identity = row
+        description = json.dumps(description, ensure_ascii=False, sort_keys=True)
         covered = count >= at_least
-        status = bin_kind if bin_kind in ("ignore", "illegal", "default", "excluded") else (
-            "covered" if covered else "uncovered"
-        )
+        required_hits = str(at_least) if bin_kind == "normal" else "—"
+        if bin_kind == "normal":
+            status = "covered" if covered else "below threshold"
+        elif bin_kind == "illegal":
+            status = "illegal hit" if count else "not hit"
+        else:
+            status = _escape_html(bin_kind)
         status_class = ("good" if covered else "bad") if bin_kind == "normal" else (
             "bad" if bin_kind == "illegal" and count else "muted")
         evidence = []
@@ -394,14 +421,15 @@ def _functional_item_page(
             origin = (origins or {}).get(origin_id, {})
             evidence.append(json.dumps({"run": origin.get("run_id", origin_id),
                                         "metadata": origin.get("metadata", {}), **record}, ensure_ascii=False))
-        proof = "<br>".join(_escape_html(value) for value in evidence) or "—"
-        parts.append(
-            f"<tr><td><code>{_escape_html(name)}</code></td>"
-            f"<td>{_escape_html(bin_kind)}</td><td>{count}</td><td>{at_least}</td>"
+        proof = (f'<details class="bin-evidence"><summary>Show evidence ({len(evidence)})</summary><code>'
+                 + "<br>".join(_escape_html(value) for value in evidence) + '</code></details>') if evidence else "—"
+        rows.append((bin_filter(row), f'{name} {bin_kind} {status} {description}',
+            f'<th scope="row"><code>{_escape_html(name)}</code></th>'
+            f"<td>{_escape_html(bin_kind)}</td><td>{count}</td><td>{required_hits}</td>"
             f'<td class="{status_class}">{status}</td>'
-            f"<td><code>{_escape_html(description)}</code></td><td>{proof}</td></tr>"
-        )
-    parts.append("</tbody></table>")
+            f"<td><code>{_escape_html(description)}</code></td><td>{proof}</td>"))
+    parts.append(navigation.paged_table("Search bins", ("Bin", "Kind", "Hits", "Required hits", "Status",
+                     "Matcher / definition", "Run evidence"), rows, bins=True, key="bins"))
     return "".join(parts)
 
 
@@ -409,9 +437,14 @@ def generate_unified_coverage_site(
     *,
     functional_paths: Sequence[str | Path] = (),
     line_coverage: Sequence[tuple[str, str | Path]] = (),
+    rtl_coverage: Sequence[Mapping[str, Any]] = (),
+    native_reports: Mapping[str, str] | None = None,
+    native_viewers: Mapping[str, str] | None = None,
     output_dir: str | Path,
     title: str = "Unified Coverage Report",
-    genhtml_command: str = "genhtml",
+    coverview_inputs: Sequence[tuple[str, str | Path]] = (),
+    coverview_source_root: str | Path | None = None,
+    coverview_source_maps: Sequence[tuple[str, str | Path]] = (),
 ) -> Path:
     """Generate a navigable static site with per-group and source pages.
 
@@ -420,21 +453,40 @@ def generate_unified_coverage_site(
     """
 
     functional = load_functional_coverage(functional_paths)
-    line_reports = [parse_lcov(path, name=name) for name, path in line_coverage]
-    if functional is None and not line_reports:
-        raise ValueError("at least one functional or line-coverage input is required")
+    links = navigation.native_links(native_reports, native_viewers)
+    if functional is None and not line_coverage and not rtl_coverage and not links and not coverview_inputs:
+        raise ValueError("at least one functional or line-coverage input, or an RTL summary, is required")
     root = Path(output_dir)
+    resolved_site = root.resolve()
+    source_root, maps = _coverview.source_directories(coverview_source_root, coverview_source_maps)
+    if any(directory is not None and directory.is_relative_to(resolved_site)
+           for directory in (source_root, *(path for _, path in maps))):
+        raise ValueError("Coverview source directories must be outside the generated site directory")
+    if any(Path(path).resolve().is_relative_to(resolved_site) for _, path in (*coverview_inputs, *line_coverage)):
+        raise ValueError("Verilator DAT and LCOV inputs must be outside the generated site directory")
+    coverview_reports = []
+    for name, path in coverview_inputs:
+        report = _coverview.from_dat(Path(path), name=name, root=source_root, maps=maps, site=resolved_site)
+        coverview_reports.append((name, report))
+    line_reports = []
+    lcov_viewers = []
+    for name, path in line_coverage:
+        data = _read_lcov(Path(path))
+        line_reports.append(_summarize_lcov(Path(path), data, name=name))
+        lcov_viewers.append(_coverview.from_lcov(data, name=name, root=source_root, maps=maps, site=resolved_site))
+    has_coverview = any(report is not None for _, report in coverview_reports)
+    if has_coverview or any(lcov_viewers):
+        viewer = _coverview.viewer_template()
     _prepare_site(root)
     assets = root / "assets"
     assets.mkdir()
-    shutil.copyfile(
-        Path(__file__).with_name("templates") / "coverage_site.css",
-        assets / "site.css",
-    )
+    templates = Path(__file__).with_name("templates")
+    (assets / "site.css").write_text("\n".join((templates / name).read_text(encoding="utf-8")
+                                               for name in ("coverage_site.css", "coverage_navigation.css")),
+                                     encoding="utf-8")
+    shutil.copyfile(templates / "coverage_interaction.js", assets / "interaction.js")
 
-    functional_cards: list[str] = []
     if functional is not None:
-        group_rows: list[str] = []
         for group in functional["groups"]:
             slug = _site_slug(group["instance"])
             relative = f"groups/{slug}/index.html"
@@ -469,33 +521,11 @@ def generate_unified_coverage_site(
                 _functional_group_page(group),
                 root_prefix="../../../",
             )
-            state = "good" if group["covered"] else "bad"
-            meaning = group["schema"].get("description", "")
-            group_rows.append(
-                f'<tr><td><a href="{relative}">{_escape_html(group["instance"])}</a></td>'
-                f'<td>{_escape_html(meaning) if meaning else "—"}</td>'
-                f'<td class="{state}">{group["coverage"]:.2f}%</td>'
-                f'<td>{group["samples"]}</td><td>{len(group["points"])}</td>'
-                f'<td>{len(group["crosses"])}</td><td>{len(group["illegal_hits"])}</td></tr>'
-            )
-        body = (
-            '<p class="muted">Select a covergroup instance to inspect point, cross, bin, '
-            'matcher, threshold and diagnostic counters.</p><table><thead><tr>'
-            '<th>Instance</th><th>Meaning</th><th>Coverage</th><th>Samples</th><th>Points</th>'
-            '<th>Crosses</th><th>Illegal</th></tr></thead><tbody>'
-            + "".join(group_rows)
-            + "</tbody></table>"
-        )
         _write_site_page(
             root / "functional" / "index.html",
             "Functional coverage",
-            body,
+            navigation.group_directory(functional, lambda name: f"groups/{_site_slug(name)}/index.html"),
             root_prefix="../",
-        )
-        functional_cards.append(
-            f'<a class="card link-card" href="functional/index.html"><div class="muted">Functional</div>'
-            f'<div class="metric">{functional["coverage"]:.2f}%</div>'
-            f'<div>{len(functional["groups"])} covergroup instance(s)</div>{_bar(functional["coverage"])}</a>'
         )
     else:
         _write_site_page(
@@ -506,80 +536,77 @@ def generate_unified_coverage_site(
         )
 
     line_rows: list[str] = []
-    line_cards: list[str] = []
-    for (name, tracefile), report in zip(line_coverage, line_reports):
+    for index, (report, detail) in enumerate(zip(line_reports, lcov_viewers), start=1):
+        name = report["name"]
         slug = _site_slug(name)
-        provider_dir = root / "line" / slug
-        command = [
-            genhtml_command,
-            str(Path(tracefile).resolve()),
-            "--output-directory",
-            str(provider_dir),
-            "--title",
-            f"{title} · {name}",
-            "--hierarchical",
-            "--show-details",
-            "--show-navigation",
-            "--legend",
-            "--dark-mode",
-            "--no-function-coverage",
-            "--no-branch-coverage",
-            "--parallel",
-            "0",
-            "--quiet",
-        ]
-        # Let genhtml determine its source prefix. Stripping the entire parent
-        # directory breaks source lookup for a single file in LCOV 2.0.
-        try:
-            subprocess.run(command, check=True, text=True, capture_output=True)
-        except FileNotFoundError as error:
-            raise RuntimeError(
-                f"{genhtml_command!r} is required for multi-page source coverage"
-            ) from error
-        except subprocess.CalledProcessError as error:
-            raise RuntimeError(
-                f"genhtml failed for {name!r}: {error.stderr.strip()}"
-            ) from error
-        _inject_genhtml_backlinks(provider_dir, root)
+        directory = root / "line" / f"{index}-{slug}"
+        directory.mkdir(parents=True)
+        body = '<p><a href="../index.html">← RTL &amp; line coverage</a></p>'
+        if detail is None:
+            body += '<p>No per-line records were provided for this LCOV dataset.</p>'
+        else:
+            (directory / "source.html").write_text(_coverview.render_report(viewer, detail), encoding="utf-8")
+            body += _coverview_entry("source.html", detail)
+            skipped = len(report["files"]) - detail.source_files
+            if skipped:
+                body += f'<p>Files with summary counts only: {skipped}. Their counts are listed below.</p>'
+        _write_site_page(directory / "index.html", name, body + _single_lcov([report]),
+                         root_prefix="../../", section="rtl")
         line_rows.append(
-            f'<tr><td><a href="{slug}/index.html">{_escape_html(name)}</a></td>'
+            f'<tr><td><a href="{directory.name}/index.html">{_escape_html(name)}</a></td>'
             f'<td>{report["line_coverage"]:.2f}%</td><td>{report["lines_hit"]}</td>'
             f'<td>{report["lines_found"]}</td><td>{len(report["files"])}</td></tr>'
         )
-        line_cards.append(
-            f'<a class="card link-card" href="line/{slug}/index.html"><div class="muted">'
-            f'{_escape_html(name)} RTL lines</div><div class="metric">{report["line_coverage"]:.2f}%</div>'
-            f'<div>{report["lines_hit"]} / {report["lines_found"]} lines</div>'
-            f'{_bar(report["line_coverage"])}</a>'
-        )
-    line_body = (
-        '<p class="muted">Select a provider, then a source directory/file to open annotated source. '
-        'The source view includes execution counts and first/next uncovered navigation.</p>'
-    )
+    line_body = navigation.native_section(rtl_coverage, links, prefix="../")
+    if coverview_reports:
+        directory = root / "line" / "coverview"
+        if has_coverview:
+            directory.mkdir(parents=True)
+        entries = []
+        for index, (name, report) in enumerate(coverview_reports, start=1):
+            entries.append(f'<h3>{_escape_html(name)}</h3>')
+            if report is None:
+                entries.append('<p>No Verilator RTL coverage points with a source location.</p>')
+                continue
+            filename = f"{index}-{_site_slug(name)}.html"
+            (directory / filename).write_text(_coverview.render_report(viewer, report), encoding="utf-8")
+            entries.append(_coverview_entry(f"coverview/{filename}", report))
+        line_body += ('<section id="coverview"><h2>Verilator source coverage</h2>'
+                      '<p>Source lines are counted once using the recorded line and branch spans. '
+                      'Individual branch outcomes are shown separately.</p>' + ''.join(entries) + '</section>')
+    line_body += _rtl_summary(rtl_coverage)
+    line_body += '<section id="lcov"><h2>LCOV line coverage</h2>'
     if line_rows:
         line_body += (
-            '<table><thead><tr><th>Provider</th><th>Coverage</th><th>Hit</th>'
+            '<p class="muted">Select a provider and source file for execution counts and missed-line navigation.</p>'
+            '<div class="table-scroll"><table><thead><tr><th>Provider</th><th>Coverage</th><th>Hit</th>'
             '<th>Found</th><th>Files</th></tr></thead><tbody>'
             + "".join(line_rows)
-            + "</tbody></table>"
+            + "</tbody></table></div>"
         )
     else:
-        line_body += '<p class="muted">No line coverage input.</p>'
+        line_body += '<p class="muted">No LCOV tracefile input.</p>'
     _write_site_page(
-        root / "line" / "index.html", "RTL line coverage", line_body, root_prefix="../"
+        root / "line" / "index.html", "RTL & line coverage", line_body + '</section>', root_prefix="../", section="rtl"
     )
 
-    overview = (
-        '<p class="alert warn">Functional coverage and RTL line coverage are independent '
-        'metrics; they are deliberately not averaged.</p>'
-        '<div class="grid">'
-        + "".join((*functional_cards, *line_cards))
-        + '</div><h2>How to investigate</h2><ol><li>Open Functional and select a '
-        'covergroup instance to inspect uncovered bins and thresholds.</li><li>Open RTL line, '
-        'select a provider and source file, then navigate directly between uncovered lines.</li></ol>'
-    )
-    _write_site_page(root / "index.html", title, overview, root_prefix="")
+    overview = navigation.overview(functional, line_reports, rtl_coverage, links, site=True,
+                                   has_coverview=has_coverview)
+    _write_site_page(root / "index.html", title, overview, root_prefix="", section="overview")
     return root / "index.html"
+
+
+def _coverview_entry(href: str, report: _coverview.CoverviewReport) -> str:
+    missing = len(report.missing_sources)
+    details = f"{report.source_files - missing} of {report.source_files} files with source text"
+    if missing:
+        details += " · Files without source text still show coverage counts"
+    if report.unlocated_points:
+        details += f" · Points omitted because they have no source location: {report.unlocated_points}"
+    first_miss = (f'<a class="action" href="{_escape_html(href + report.first_miss)}" target="_blank" '
+                  'rel="noopener">First uncovered line ↗</a>') if report.first_miss else ""
+    return (f'<div class="native-entry"><a class="action" href="{href}" target="_blank" rel="noopener">'
+            f'Open Coverview ↗</a>{first_miss}</div><p class="muted">{details}</p>')
 
 
 def _escape_html(value: str) -> str:
@@ -592,18 +619,72 @@ def _escape_html(value: str) -> str:
     )
 
 
+def _single_lcov(reports: Sequence[Mapping[str, Any]]) -> str:
+    parts = ['<section id="lcov"><h2>LCOV line coverage</h2>']
+    if not reports:
+        parts.append('<p class="muted">No LCOV tracefile input.</p>')
+    for index, report in enumerate(reports):
+        rows = []
+        files = sorted(report["files"], key=lambda file: (file["lines_hit"] == file["lines_found"], file["path"]))
+        for file in files:
+            path = file["path"]
+            rows.append(("gap" if file["lines_hit"] < file["lines_found"] else "", path,
+                         f'<th scope="row"><code>{_escape_html(path)}</code></th>'
+                         f'<td>{file["line_coverage"]:.2f}%</td><td>{file["lines_hit"]} / {file["lines_found"]}</td>'
+                         f'<td>{_escape_html(", ".join(file["uncovered_lines"]) or "—")}</td>'))
+        parts.append(f'<details class="rtl-details"><summary>{_escape_html(report["name"])} · '
+                     f'{report["line_coverage"]:.2f}%</summary>' + navigation.paged_table(
+                         'Search source files', ('Source', 'Coverage', 'Hit / Found', 'Uncovered lines'),
+                         rows, key=f'lcov-{index}') + '</details>')
+    return ''.join(parts) + '</section>'
+
+
+def _rtl_summary(datasets: Sequence[Mapping[str, Any]]) -> str:
+    if not datasets:
+        return ""
+    sections = ['<section id="rtl-summary"><h2>RTL coverage summary</h2>'
+                '<p>Source-line coverage counts distinct file and line locations. Statement and branch '
+                'coverage count execution targets; several can share one source line. '
+                'Counts and scopes are shown separately for each dataset.</p>']
+    for data in datasets:
+        sections.append(f'<details class="rtl-details"><summary>{_escape_html(data["name"])} · '
+                        f'{_escape_html(data["simulator"])}</summary><p>{_escape_html(data["scope"])}</p>'
+                        '<div class="table-scroll">'
+                        '<table><thead><tr><th>Metric</th><th>Unit</th><th>Covered / total</th>'
+                        '<th>Coverage</th><th>Basis</th></tr></thead><tbody>')
+        for kind, row in data["metrics"].items():
+            if row["status"] == "measured":
+                count = f'{row["covered"]} / {row["total"]}'
+                rate = f'{_percentage(row["covered"], row["total"]):.2f}%'
+            elif row["status"] == "no_targets":
+                count, rate = "0 / 0", "No targets reported"
+            else:
+                count, rate = "—", "Not available in this input"
+            cells = (kind, row["unit"], count, rate, row["basis"] or "—")
+            sections.append("<tr>" + "".join(f"<td>{_escape_html(cell)}</td>" for cell in cells) + "</tr>")
+        sections.append("</tbody></table></div></details>")
+    return "".join(sections) + "</section>"
+
+
 def _line_argument(value: str) -> tuple[str, Path]:
     if "=" not in value:
         raise argparse.ArgumentTypeError("expected NAME=PATH")
     name, path = value.split("=", 1)
-    if not name or not path:
+    if not name.strip() or not path.strip():
         raise argparse.ArgumentTypeError("expected non-empty NAME=PATH")
     return name, Path(path)
 
 
+def _native_argument(value: str) -> tuple[str, str]:
+    simulator, separator, url = value.partition("=")
+    if not separator or not simulator or not url:
+        raise argparse.ArgumentTypeError("expected SIMULATOR=URL")
+    return simulator, url
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Combine Toffee functional coverage and LCOV into HTML"
+        description="Summarize simulator coverage data and render Toffee coverage reports"
     )
     parser.add_argument(
         "--functional",
@@ -620,6 +701,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         metavar="NAME=PATH",
         help="LCOV tracefile labelled by simulator/run; repeat as needed",
     )
+    adapters = (
+        ("verilator-dat", rtl_data.from_verilator_dat, "Verilator coverage.dat (already merged if needed)"),
+        ("vcs-json", rtl_data.from_vcs_json, "Picker VCS coverage query JSON (schema version 1)"),
+        ("uvs-json", rtl_data.from_uvs_json, "uvcov dashboard data/coverage.json"),
+    )
+    for option, _, description in adapters:
+        parser.add_argument(f"--{option}", type=_line_argument, action="append", default=[],
+                            metavar="NAME=PATH", help=description)
+    parser.add_argument("--rtl-data", type=Path, action="append", default=[], metavar="PATH",
+                        help="read a Toffee RTL summary JSON or legacy per-metric report")
+    parser.add_argument("--rtl-output", type=Path, metavar="FILE",
+                        help="write all RTL coverage metrics to one new JSON file")
+    parser.add_argument("--native-report", type=_native_argument, action="append", default=[], metavar="SIMULATOR=URL",
+                        help="link to an existing VCS URG or UVS uvcov HTML report (vcs or uvs)")
+    parser.add_argument("--native-viewer", type=_native_argument, action="append", default=[], metavar="SIMULATOR=URL",
+                        help="link to a hosted Verdi or UVD browser page (vcs or uvs)")
     parser.add_argument(
         "--output",
         type=Path,
@@ -632,26 +729,91 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--title", default="Unified Coverage Report")
     parser.add_argument("--template", type=Path)
-    parser.add_argument("--genhtml", default="genhtml")
+    parser.add_argument("--coverview-source-root", type=Path, metavar="DIR",
+                        help="read and embed covered source files under this local directory")
+    parser.add_argument("--coverview-source-map", type=_line_argument, action="append", default=[],
+                        metavar="BUILD_PREFIX=LOCAL_DIR", help="remap an absolute source path prefix; repeat as needed")
     args = parser.parse_args(argv)
-    if args.output is None and args.site is None:
-        parser.error("at least one of --output or --site is required")
+    if args.output is None and args.site is None and args.rtl_output is None:
+        parser.error("at least one of --output or --site or --rtl-output is required")
+    if (args.coverview_source_root is not None or args.coverview_source_map) and (
+        args.site is None or not (args.verilator_dat or args.line_coverage)
+    ):
+        parser.error("Coverview source options require --site with --verilator-dat or --line-coverage")
+    reports, viewers = dict(args.native_report), dict(args.native_viewer)
+    if len(reports) != len(args.native_report) or len(viewers) != len(args.native_viewer):
+        parser.error("only one native report and one native viewer may be specified per simulator")
+    if (reports or viewers) and args.output is None and args.site is None:
+        parser.error("native coverage links require --output or --site")
+    try:
+        navigation.native_links(reports, viewers)
+    except ValueError as error:
+        parser.error(str(error))
+    sources = [*args.functional, *args.rtl_data, *(path for _, path in args.line_coverage)]
+    if args.output is not None:
+        sources.append(args.template or Path(__file__).with_name("templates") / "unified_coverage.html")
+    sources.extend(file for path in args.rtl_data if path.is_dir()
+                   for file in rtl_data.metric_paths(path).values() if file.exists())
+    for option, _, _ in adapters:
+        sources.extend(path for _, path in getattr(args, option.replace("-", "_")))
+    for destination in (args.output, args.rtl_output):
+        if destination and any(destination.resolve() == path.resolve() for path in sources):
+            parser.error("a report output cannot replace an input file")
+    if args.site and any(path.resolve().is_relative_to(args.site.resolve()) for path in sources):
+        parser.error("report inputs must be outside the generated site directory")
+    if args.rtl_output is not None:
+        summary = args.rtl_output.resolve()
+        if summary.exists() or args.rtl_output.is_symlink():
+            parser.error("--rtl-output must be a new JSON file")
+        if args.site:
+            site = args.site.resolve()
+            if summary.is_relative_to(site) or site.is_relative_to(summary):
+                parser.error("--rtl-output must be outside the generated site directory")
+        if args.output:
+            html = args.output.resolve()
+            if html.is_relative_to(summary) or summary.is_relative_to(html):
+                parser.error("--output and --rtl-output must be separate files")
+    try:
+        rtl_reports = [dataset for path in args.rtl_data for dataset in rtl_data.read_report(path)]
+        for option, adapter, _ in adapters:
+            rtl_reports.extend(adapter(path, name=name)
+                               for name, path in getattr(args, option.replace("-", "_")))
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    if args.rtl_output and not rtl_reports:
+        parser.error("--rtl-output requires --rtl-data or a simulator data input")
+    if args.rtl_output is not None:
+        try:
+            rtl_data.write_report(args.rtl_output, rtl_reports)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
     if args.output is not None:
         generate_unified_coverage_report(
             functional_paths=args.functional,
             line_coverage=args.line_coverage,
+            rtl_coverage=rtl_reports,
+            native_reports=reports,
+            native_viewers=viewers,
             output=args.output,
             title=args.title,
             template=args.template,
         )
     if args.site is not None:
-        generate_unified_coverage_site(
-            functional_paths=args.functional,
-            line_coverage=args.line_coverage,
-            output_dir=args.site,
-            title=args.title,
-            genhtml_command=args.genhtml,
-        )
+        try:
+            generate_unified_coverage_site(
+                functional_paths=args.functional,
+                line_coverage=args.line_coverage,
+                rtl_coverage=rtl_reports,
+                native_reports=reports,
+                native_viewers=viewers,
+                output_dir=args.site,
+                title=args.title,
+                coverview_inputs=args.verilator_dat,
+                coverview_source_root=args.coverview_source_root,
+                coverview_source_maps=args.coverview_source_map,
+            )
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
     return 0
 
 

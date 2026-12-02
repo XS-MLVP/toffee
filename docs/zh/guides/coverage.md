@@ -341,12 +341,13 @@ CoverageMergeError，计数保持不变。应合并独立运行的最终快照�
 
 ## 统一 HTML 报告
 
-Verilator coverage 先转换为 LCOV，其他能产生 LCOV 的 simulator 使用同一入口：
+Verilator 可直接使用合并后的 DAT；已有 LCOV `.info` 的项目也可以使用 `--line-coverage`：
 
 ```bash
 toffee-coverage-report \
   --functional functional-coverage.json \
-  --line-coverage Verilator=line-coverage.info \
+  --verilator-dat Verilator=coverage.dat \
+  --coverview-source-root "$PWD" \
   --site coverage-report
 ```
 
@@ -354,11 +355,96 @@ toffee-coverage-report \
 
 - functional covergroup/point/cross 分级页面；
 - 每个 bin 的目标、命中次数和描述；
-- genhtml 生成的逐文件、逐行 RTL coverage；
+- 内置 Coverview 生成的逐文件、逐行 RTL 详情；
 - functional 与 line coverage 的统一导航。
 
 完整样例见
 [functional_coverage.py](https://github.com/XS-MLVP/toffee/blob/main/examples/coverage/functional_coverage.py)。
+
+### 汇总已有的 RTL 覆盖率数据
+
+`toffee-coverage-report` 也能离线输出 RTL 覆盖率摘要：**所有指标放在一个 JSON 中，
+不同仿真器使用相同的结构**。不需要重跑仿真，也不需要在报告机上安装仿真器。
+以下三个输入按需提供，可以只选一个：
+
+```bash
+toffee-coverage-report \
+  --verilator-dat Verilator=coverage.dat \
+  --vcs-json VCS=vcs-query.json \
+  --uvs-json UVS=uvcov-report/data/coverage.json \
+  --rtl-output rtl-coverage.json
+
+toffee-coverage-report \
+  --rtl-data rtl-coverage.json \
+  --functional functional-coverage.json \
+  --output coverage.html
+```
+
+- `--verilator-dat` 读取原始 DAT。行和分支记录都可能携带可执行源码范围；按文件和行号去重，
+  对应的任一计数大于零，该行即命中。同一行可以已命中，同时仍有未命中的分支结果。
+  分支、翻转、表达式、FSM 等指标仍按原始点分别统计；翻转、表达式、FSM 不计入源码行。
+  大于零的命中规则可能与 `verilator_coverage` 显示的阈值不同。
+- `--vcs-json` 读取 Picker 的 VCS 查询工具 `coverage/coverage` 输出的 schema v1 JSON；
+  例如使用 `--database DUT.vdb --kind line --kind branch --kind toggle --kind condition --kind fsm`。
+  VCS 的 `line` 按语句计，`fsm` 是当前查询工具的跳转统计。查询结果缺少完整源码行
+  和 FSM 状态计数，所以这两项不会从缺口清单推算。
+- `--uvs-json` 读取 `uvcov` 的 `data/coverage.json`（不是 `data/code_coverage.json`）。
+  首版保留报告原有的统计范围、语句数和 FSM 总项数，不推算源码行或拆分 FSM 总数。
+
+`--rtl-output` 指定一个尚不存在的 JSON 文件。文件包含 `format: "toffee-rtl-coverage"`、
+`version` 和 `datasets`。每个数据集都注明仿真器和统计范围，各自的指标放在 `metrics` 中。
+源码行、语句仍分开计数；FSM 的状态、跳转和未拆分的原生统计也各自保留。
+`metrics` 中的每项都带 `covered`、`total`、`unit`、`basis` 和 `status`。
+`unavailable` 表示输入未提供数据，`no_targets` 表示输入报告了 `0/0`，二者都不是 `0%`。
+
+`--rtl-data` 可以读取摘要 JSON，也兼容旧的分指标目录或单个指标文件。要把旧目录转成单个 JSON，
+用 `--rtl-data` 指定旧目录，再用 `--rtl-output` 指定新文件。本入口不合并多轮数据；需要累计结果时
+请先用原生工具合并。JSON 只存**摘要**，不含逐覆盖点数据；已有 LCOV 仍可用 `--line-coverage` 加入报告。
+
+### 从总览排查覆盖缺口
+
+**Functional**（功能覆盖）和 **RTL & line**（RTL 与行覆盖）是两个独立的一级入口。
+点击 **Review functional gaps**，可从覆盖组进入覆盖点或交叉，再查看具体 bin。搜索会匹配当前列表
+的全部条目，而不只是当前页；长列表每页显示 50 行，支持直接跳页。bin 可按零命中、部分命中未达阈值、
+非法命中筛选。选择 **All** 可查看已达标、忽略或排除的条目；忽略和排除不算作覆盖缺口。
+覆盖目标与测试通过是独立结论。通过 **Browse RTL coverage** 进入独立的 RTL 板块查看指标、原生入口
+和 LCOV。RTL 总览报告源码行覆盖；输入只有语句统计时，源码行覆盖显示为不可用，语句统计仍列在 RTL 明细中。
+
+VCS 和 UVS 的原始代码行详情仍由厂商工具查看。可把已经发布的 URG、uvcov 报告，以及
+UCAgent/Xpra 提供的 Verdi、UVD 启动页或查看页链接到首页：
+
+```bash
+toffee-coverage-report --functional functional.json --rtl-data rtl-coverage.json \
+  --native-report vcs=../urg/dashboard.html \
+  --native-viewer uvs=https://verification.example/workspace/coverage/open-uvd.html \
+  --site coverage-report
+```
+
+两个选项都支持 `vcs` 和 `uvs`，每种工具每个选项可指定一次。相对路径按报告首页位置解析；
+若同时生成单页和站点，建议使用部署后的 HTTP(S) 地址。请使用可信、与本次回归对应的链接。
+Toffee 不生成厂商 HTML、不执行启动命令，也不代替宿主进行认证、授权和会话管理。
+原生页面可能采用与 Toffee 摘要不同的统计范围；以页面标注的口径为准。
+
+### 用 Coverview 查看源码覆盖详情
+
+Toffee 随包分发固定版本的 [Coverview](https://github.com/antmicro/coverview)（Apache-2.0），
+不需要下载模板或安装 `genhtml`。生成的独立 HTML 保留 Coverview 署名，并带许可、第三方声明和改动说明。
+
+```bash
+toffee-coverage-report --verilator-dat DUT=coverage.dat \
+  --coverview-source-root "$PWD" --site coverage-report
+```
+
+若 DAT 中记录的是另一台机器的源码路径，使用 `--coverview-source-map /ci/checkout=/local/checkout`
+映射目录前缀；可重复指定，优先匹配最长前缀。建议提供产生该 DAT 的同版本源码。
+未指定源码目录、文件缺失或超出指定目录时，详情页仍保留可定位的计数，但不显示对应源码内容。
+
+在 **RTL & line → Verilator source coverage** 中打开 Coverview，或点击 **First uncovered line**。
+每份包含源码位置的 `--verilator-dat` 输入生成一个独立的离线页面。源码行与 Toffee 摘要一样从行和分支记录投影；
+分支结果、翻转、表达式、FSM 状态和跳转单独显示。未记录源码位置的点仍可计入
+Toffee 的摘要，但不能在查看器中定位。`--line-coverage NAME=PATH` 也走 Coverview；已有 LCOV
+只将 `DA` 作为行明细，只有 `LF/LH` 的文件保留摘要，不推断行号或从 `BRDA` 推断指标。
+明细与允许打包的源码作为压缩 ZIP 嵌在详情 HTML 中，无需手动解压、搭服务器或联网。
 
 ## 从事务字段采样并设置门控
 
@@ -437,11 +523,9 @@ toffee-coverage-report --functional functional-coverage.json --output coverage.h
 ```
 
 Python 的 `generate_unified_coverage_report(functional_paths=[...], output=...)` 同样生成
-自包含 HTML；`generate_unified_coverage_site(..., output_dir=...)` 生成站点。只有需要
-LCOV 源码行页面的站点才依赖 genhtml；单文件报告及仅 functional 的站点不要求该工具。
+自包含 HTML；`generate_unified_coverage_site(..., output_dir=...)` 生成带 Coverview 详情的站点。
 站点输出必须为空或已有 Toffee 站点标记，不覆盖其他非空目录。
-LCOV 中引用的源文件必须在生成报告的环境中可读；框架交由 genhtml 决定显示路径，
-不会通过强行剥离目录前缀改变源码查找。
+在站点生成时通过 `coverview_source_root` 或 `coverview_source_maps` 指定允许打包的源码目录。
 
 已有数据模型可用 `parse_lcov()`、`build_unified_coverage_model()` 和
 `render_unified_coverage_html()` 分别完成解析、组合与渲染。functional bins 与 simulator

@@ -1,8 +1,9 @@
 """Domain integration uses public hooks, not private collector replacement."""
 import json
+from pathlib import Path
 import pytest
 from .test_execution import run_cli
-from .test_native import NATIVE, TOOL
+from .test_native import NATIVE, TOOL, points
 
 
 def test_synthetic_groups_do_not_contribute_to_measured_bins(tmp_path):
@@ -110,4 +111,5 @@ def test_early_close(factory):
     manifest=json.loads((output/'manifest.json').read_text())
     native,=[row for row in manifest['artifacts'] if row['kind']=='native']
     assert native['input_files']==1 and manifest['cleanup_complete']
-    assert 'DA:1,7' in next(output.glob('native/*/coverage.info')).read_text()
+    counts = points(Path(native['path']))
+    assert [count for key, count in counts.items() if b'\x01page\x02v_line/DUT' in key] == [7]

@@ -5,7 +5,6 @@ from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
 import unittest
-import shutil
 
 import pytest
 
@@ -16,11 +15,13 @@ from toffee import (
     CoverPointDef,
     CrossDef,
     CoverageMergeError,
+    IllegalBinError,
     generate_unified_coverage_report,
     generate_unified_coverage_site,
     parse_lcov,
 )
-from toffee.coverage_report import main
+from toffee.coverage_report import main, render_unified_coverage_html
+from toffee.coverage._report_navigation import PAGE_SIZE
 
 
 @pytest.mark.parametrize("text,message", [
@@ -56,7 +57,109 @@ def test_report_cli_requires_output(capsys):
     assert caught.value.code == 2 and "--output or --site" in capsys.readouterr().err
 
 
-@pytest.mark.skipif(shutil.which("genhtml") is None, reason="requires genhtml")
+def test_native_links_are_available_without_summary_inputs(tmp_path):
+    html, site = tmp_path / "report.html", tmp_path / "report"
+    assert main(["--output", str(html), "--site", str(site),
+                 "--native-report", "vcs=../urg/dashboard.html",
+                 "--native-report", "uvs=../uvcov/dashboard.html",
+                 "--native-viewer", "uvs=/task/demo/cmd/api/xpra/sessions/session/view?a=1&b=2",
+                 "--native-viewer", "vcs=https://viewer.example/verdi"]) == 0
+    for page, prefix in ((html, ""), (site / "line" / "index.html", "../")):
+        content = page.read_text()
+        assert f'href="{prefix}../urg/dashboard.html"' in content and "Open URG report" in content
+        assert f'href="{prefix}../uvcov/dashboard.html"' in content and "Open uvcov report" in content
+        assert "Open UVD in browser" in content and "Open Verdi in browser" in content
+        assert 'href="/task/demo/cmd/api/xpra/sessions/session/view?' in content
+        assert "a=1&amp;b=2" in content and 'rel="noopener noreferrer"' in content
+        assert "may use a different coverage scope" in content
+    assert 'href="line/index.html">Browse RTL coverage' in (site / "index.html").read_text()
+    assert "Open URG report" not in (site / "index.html").read_text()
+
+
+@pytest.mark.parametrize("value", ["vcs=javascript:alert(1)", "uvs=//viewer.example",
+                                    "uvs=https://user:password@viewer.example", "uvs=/\\example", "other=a.html"])
+def test_native_links_reject_unsafe_or_unknown_options(tmp_path, capsys, value):
+    html = tmp_path / "report.html"
+    with pytest.raises(SystemExit) as caught:
+        main(["--output", str(html), "--native-viewer", value])
+    assert caught.value.code == 2 and "native coverage" in capsys.readouterr().err
+    assert not html.exists()
+
+
+def test_report_overview_and_bin_gaps_distinguish_exclusions_and_illegal_hits(tmp_path):
+    definition = CoverGroupDef("fetch", (CoverPointDef("kind", {
+        "hit": Bin.values(1), "partial": Bin.values(2, at_least=2),
+        "ignored": Bin.ignore(Bin.values(3)), "suppressed": Bin.values(3),
+        "forbidden": Bin.illegal(Bin.values(4)),
+    }),))
+    group = definition.instantiate("ifu0")
+    group.sample({"kind": 1})
+    group.sample({"kind": 2})
+    with pytest.raises(IllegalBinError):
+        group.sample({"kind": 4})
+    functional = CoverageDatabase([group]).write_json(tmp_path / "functional.json")
+    output = tmp_path / "report.html"
+    generate_unified_coverage_report(functional_paths=[functional], output=output)
+    overview = output.read_text()
+    assert "0 / 1 groups accepted" in overview and "1 bin below threshold" in overview
+    assert "<p>1 illegal hit</p>" in overview
+    assert 'href="#group-0"' in overview and "Search covergroups" in overview
+    site = tmp_path / "report"
+    generate_unified_coverage_site(functional_paths=[functional], output_dir=site)
+    point_page, = site.glob("functional/groups/*/points/*.html")
+    point = point_page.read_text()
+    assert "Search bins" in point and "Required hits" in point
+    assert re.findall(r'data-status="(?:illegal|partial)"[^>]*><th scope="row"><code>(.*?)</code>', point) == ["forbidden", "partial"]
+    assert '<td>illegal</td><td>1</td><td>—</td><td class="bad">illegal hit</td>' in point
+    assert "suppressed" in point and "excluded" in point
+    group_page, = site.glob("functional/groups/*/index.html")
+    assert "Illegal hits</td>" in group_page.read_text()
+
+
+def test_large_site_tables_keep_only_one_page_of_rows_in_markup(tmp_path):
+    size = PAGE_SIZE + 3
+    busy = CoverGroupDef("busy", tuple(
+        CoverPointDef(f"point {index:03}",
+                      {f'bin {j:03}</script>': Bin.values(j) for j in range(size)} if index == 0 else
+                      {"only": Bin.values(0)})
+        for index in range(size)
+    )).instantiate("busy")
+    simple = CoverGroupDef("simple", (CoverPointDef("point", {"only": Bin.values(0)}),))
+    groups = [busy, *(simple.instantiate(f"dut {i:03}") for i in range(size - 1))]
+    functional = CoverageDatabase(groups).write_json(tmp_path / "functional.json")
+    site = tmp_path / "site"
+    generate_unified_coverage_site(functional_paths=[functional], output_dir=site)
+    directory = site / "functional/index.html"
+    group_page, = site.glob("functional/groups/busy-*/index.html")
+    point_page, = site.glob("functional/groups/busy-*/points/point-000-*.html")
+    for path in (directory, group_page, point_page):
+        html = path.read_text()
+        assert html.count("<tr data-filter-row") == PAGE_SIZE
+        tail = re.search(r'<script type="application/json" data-filter-tail>(.*?)</script>', html)[1]
+        assert len(json.loads(tail)) == 3
+    assert "bin 052</script>" in json.loads(tail)[-1][1]
+    assert "bin 052&lt;/script&gt;" in json.loads(tail)[-1][2]
+
+
+def test_cli_does_not_replace_its_template(tmp_path, capsys):
+    template = tmp_path / "template.html"
+    template.write_text("@@TITLE@@")
+    with pytest.raises(SystemExit) as caught:
+        main(["--template", str(template), "--output", str(template)])
+    assert caught.value.code == 2 and "cannot replace an input" in capsys.readouterr().err
+    assert template.read_text() == "@@TITLE@@"
+
+
+def test_renderer_does_not_replace_template_through_a_hard_link(tmp_path):
+    template = tmp_path / "template.html"
+    template.write_text("@@TITLE@@")
+    output = tmp_path / "output.html"
+    output.hardlink_to(template)
+    with pytest.raises(ValueError, match="cannot replace the HTML template"):
+        render_unified_coverage_html({}, output, template=template)
+    assert template.read_text() == "@@TITLE@@"
+
+
 def test_cli_generates_both_outputs_and_protects_unowned_directory(tmp_path):
     group = CoverGroupDef("cli", (CoverPointDef("a", {"zero": Bin.values(0)}),)).instantiate("dut")
     group.sample({"a": 0})
@@ -81,21 +184,15 @@ def test_cli_generates_both_outputs_and_protects_unowned_directory(tmp_path):
     assert kept.read_text() == "user data"
 
 
-@pytest.mark.parametrize("missing", [False, True])
-def test_site_reports_genhtml_failures(tmp_path, monkeypatch, missing):
-    import subprocess
-
+def test_site_lcov_summary_only_without_detail_page(tmp_path):
     line = tmp_path / "line.info"
-    line.write_text("SF:/rtl/test.sv\nDA:1,1\nend_of_record\n")
-
-    def broken(command, **kwargs):
-        if missing:
-            raise FileNotFoundError("missing genhtml")
-        raise subprocess.CalledProcessError(2, command, stderr="source file unavailable\n")
-
-    monkeypatch.setattr(subprocess, "run", broken)
-    with pytest.raises(RuntimeError, match="required" if missing else "source file unavailable"):
-        generate_unified_coverage_site(line_coverage=[("rtl", line)], output_dir=tmp_path / "site")
+    line.write_text("SF:/rtl/test.sv\nLF:2\nLH:1\nend_of_record\n")
+    site = tmp_path / "site"
+    generate_unified_coverage_site(line_coverage=[("rtl", line)], output_dir=site)
+    page, = (site / "line").glob("*/index.html")
+    assert "No per-line records" in page.read_text()
+    assert "50.00%" in page.read_text()
+    assert not (page.parent / "source.html").exists()
 
 
 def test_module_entry_point_generates_report(tmp_path, monkeypatch):
@@ -222,7 +319,7 @@ class CoverageReportTests(unittest.TestCase):
         self.assertIn("Covers end-to-end fetch behavior.", group_document)
         self.assertIn("Classifies the fetch result.", group_document)
         self.assertIn("Classifies the fetch result.", point_document)
-        self.assertIn("uncovered", point_document)
+        self.assertIn("below threshold", point_document)
         self.assertIn("Matcher / definition", point_document)
 
 
@@ -298,12 +395,8 @@ async def test_pattern_diagnostics_are_optional_in_reports(tmp_path, diagnostics
         backend.close()
 
 
-# Exercise real source rendering as well as the renderer-independent model.
-# genhtml is an optional report dependency; CI installs lcov explicitly.
 @pytest.mark.parametrize("layout", ["single", "nested"])
-def test_real_genhtml_resolves_sources_and_links_back(tmp_path, layout):
-    if shutil.which("genhtml") is None:
-        pytest.skip("source coverage pages require genhtml (lcov)")
+def test_lcov_site_resolves_sources_and_links_back(tmp_path, layout):
     sources = [tmp_path / "counter.sv"]
     if layout == "nested":
         sources.append(tmp_path / "child" / "other.sv")
@@ -315,11 +408,9 @@ def test_real_genhtml_resolves_sources_and_links_back(tmp_path, layout):
         records.append(f"SF:{source}\nDA:1,1\nDA:2,0\nLF:2\nLH:1\nend_of_record\n")
     trace.write_text("".join(records))
     site = tmp_path / "report"
-    index = generate_unified_coverage_site(line_coverage=[("RTL", trace)], output_dir=site)
-    pages = list((site / "line").rglob("*.gcov.html"))
+    index = generate_unified_coverage_site(line_coverage=[("RTL", trace)], output_dir=site,
+                                           coverview_source_root=tmp_path)
+    page, = (site / "line").glob("*/source.html")
     assert index.is_file()
-    assert len(pages) == len(sources)
-    for page in pages:
-        document = page.read_text()
-        assert "module counter" in document
-        assert "Unified coverage overview" in document
+    assert f"{len(sources)} of {len(sources)} files with source text" in (page.parent / "index.html").read_text()
+    assert "Back to Toffee RTL coverage" in page.read_text()

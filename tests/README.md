@@ -9,7 +9,6 @@ mkdocs build --strict
 
 `--require-xspcomm` 严格检查原生绑定及匹配接口。
 普通 `pytest` 可运行纯 Python 测试；完整回归使用上面的原生检查选项。
-多页 HTML 报告的测试还需要系统安装 `genhtml`。
 
 ## 测试放在哪里
 

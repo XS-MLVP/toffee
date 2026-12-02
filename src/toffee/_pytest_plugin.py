@@ -15,9 +15,10 @@ import pytest
 from ._artifact_io import fingerprint, write
 from ._runner_artifacts import read_checked
 from ._coverage_capture import capture, live_groups, suspended
-from ._verilator_coverage import NativeCollector, export_lcov, merge
+from ._verilator_coverage import NativeCollector, merge
 from .coverage import CoverageDatabase
-from .coverage_report import build_unified_coverage_model, parse_lcov, render_unified_coverage_html
+from .coverage.rtl import from_verilator_dat
+from .coverage_report import build_unified_coverage_model, render_unified_coverage_html
 from .outcomes import case_status, phase_record
 
 
@@ -319,26 +320,24 @@ class _ExecutionCoverage:
                 native.setdefault(row["build"]["build_id"], []).append(row)
             worker_metadata.append(dict(worker=worker, receipt_sha256=identity["sha256"],
                 native_inputs=receipt["native_inputs"]))
-        artifacts, lines = [], []
+        artifacts, rtl_coverage = [], []
         for key, rows in sorted(native.items()):
             build, points = rows[0]["build"], rows[0]["points"]
             if any(row["build"] != build or row["points"] != points for row in rows):
                 raise ValueError("worker native build or point universe differs")
             target = self.root / "native" / key / "coverage.dat"
             merge([Path(row["artifact"]["path"]) for row in rows], target, build, points)
-            info = target.with_suffix(".info")
             artifacts.append(dict(kind="native", build=build,
                 input_files=sum(row["input_files"] for row in rows), **fingerprint(target)))
-            if export_lcov(target, info, build):
-                lines.append(parse_lcov(info, name=build["name"]))
-                artifacts.append(dict(kind="lcov", **fingerprint(info)))
+            rtl_coverage.append(from_verilator_dat(target, name=build["name"]))
         functional = database.report() if database.groups else None
         if self.export_json and functional:
             artifacts.append(dict(kind="functional", **write(self.root / "functional-coverage.json", functional)))
-        if functional or lines or native:
+        if functional or rtl_coverage:
             report = self.root / "coverage.html"
-            render_unified_coverage_html(build_unified_coverage_model(functional=functional, line_coverage=lines,
-                title=f"Toffee coverage (test exit status {int(session.exitstatus)})"), report)
+            model = build_unified_coverage_model(functional=functional, line_coverage=(), rtl_coverage=rtl_coverage,
+                title=f"Toffee coverage (test exit status {int(session.exitstatus)})")
+            render_unified_coverage_html(model, report)
             artifacts.append(dict(kind="html", **fingerprint(report)))
         counts = Counter(case_status(phases) for phases in self.reports.values())
         if self.collection is None or set(self.reports) != set(self.collection):

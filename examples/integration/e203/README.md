@@ -6,7 +6,7 @@
 
 ## 构建与运行
 
-需要 Picker、Verilator、C++ 编译器、当前 xspcomm，以及提供 `genhtml` 的 lcov。
+需要 Picker、Verilator、C++ 编译器和当前 xspcomm。
 在 Toffee 仓库根目录执行，替换本机工具路径：
 
 ```bash

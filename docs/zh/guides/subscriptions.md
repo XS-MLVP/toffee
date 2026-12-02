@@ -27,6 +27,7 @@ async with Execution(backend) as execution:
 - `lossless`：队列满时显式失败；
 - `latest`：队列满时丢弃旧项目，只保留新值；
 - `capture=` 必须是同步函数，用于在命中 phase 立即制作不可变 snapshot；
+- `capture=` 只读信号；`toffee check` 使用静态分析，将 `capture=` 中可识别的 DUT 写入和 Driver 提交报告为 `observation-write`。需要根据观测安排后续驱动时，由负责组合组件的代码处理；
 - handler 必须是 `async def`。
 
 有 capture 时，handler 接收 capture 的返回值；省略 capture 时接收 XEvent。

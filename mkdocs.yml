@@ -31,6 +31,7 @@ nav:
     - 持续订阅事件: guides/subscriptions.md
     - 集成 asyncio 与 pytest: guides/asyncio-and-pytest.md
   - 验证组件:
+    - 初始化和检查验证工程: guides/project-layout.md
     - 绑定信号与结构化数据: guides/data.md
     - 编写 Driver: guides/drivers.md
     - 采集 Monitor 输出: guides/monitors.md
@@ -108,6 +109,7 @@ plugins:
         持续订阅事件: Subscribe to events
         集成 asyncio 与 pytest: Integrate asyncio and pytest
         验证组件: Verification components
+        初始化和检查验证工程: Initialize and check a verification project
         绑定信号与结构化数据: Bind signals and structured data
         编写 Driver: Write a Driver
         采集 Monitor 输出: Capture Monitor output

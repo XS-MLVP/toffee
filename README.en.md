@@ -79,6 +79,10 @@ For real RTL, use a Picker-generated DUT Python package and connect its xspcomm 
 through `XCommClockBackend`. See [real DUT integration](https://github.com/XS-MLVP/toffee/blob/main/docs/en/getting-started/native-and-next.md)
 for preparation and dependencies.
 
+Use `toffee init ./verification` to create a minimal layout. Use `toffee check ./verification`
+to check component locations, imports, and inheritance in a new or existing project.
+See [initialize and check a verification project](https://github.com/XS-MLVP/toffee/blob/main/docs/en/guides/project-layout.md).
+
 Use `toffee run` to execute larger regressions in parallel and aggregate coverage. For example:
 
 ```bash

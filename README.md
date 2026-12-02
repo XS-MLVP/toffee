@@ -71,6 +71,9 @@ python3 -m pytest -q examples/getting_started/test_accumulator.py::test_one_inpu
 接入真实 RTL 时，使用 Picker 生成的 DUT Python 包，通过 `XCommClockBackend`
 连接 xspcomm 的时钟与信号。具体准备和依赖要求见[真实 DUT 接入指南](https://github.com/XS-MLVP/toffee/blob/main/docs/zh/getting-started/native-and-next.md)。
 
+用 `toffee init ./verification` 建立最小目录，用 `toffee check ./verification`
+检查组件的目录、导入和继承。已有工程也可直接检查，见[初始化和检查验证工程](https://github.com/XS-MLVP/toffee/blob/main/docs/zh/guides/project-layout.md)。
+
 测试增多后，用 `toffee run` 并行执行并汇总覆盖率。例如，运行整个入门示例目录：
 
 ```bash

@@ -12,11 +12,16 @@ import pytest
 SOURCE = Path(__file__).resolve().parents[2] / "src"
 
 
-def run_cli(tmp_path, text, *, workers=1, options=(), expected=0, output_name="artifacts"):
+def run_cli(
+    tmp_path, text, *, workers=1, options=(), expected=0,
+    output_name="artifacts", env_extra=None,
+):
     test = tmp_path / "test_user.py"
     test.write_text(text)
     output = tmp_path / output_name
     env = dict(os.environ, PYTHONPATH=str(SOURCE), PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
+    if env_extra:
+        env.update(env_extra)
     result = subprocess.run([sys.executable, "-m", "toffee", "run", str(test),
         "--workers", str(workers), "--output", str(output), "-q", *options],
         cwd=tmp_path, env=env, text=True, capture_output=True, timeout=60)

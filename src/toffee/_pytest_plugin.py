@@ -1,6 +1,7 @@
 """Pytest plugin entry point for managed runs, coverage, and outcome reporting."""
 from __future__ import annotations
 
+import argparse
 from collections import Counter
 from collections.abc import Iterable
 from datetime import datetime, timezone
@@ -49,11 +50,86 @@ def pytest_addoption(parser):
     group.addoption("--toffee-keep-coverage-inputs", action="store_true")
     group.addoption("--toffee-export-coverage-json", action="store_true")
     group.addoption("--toffee-native-coverage-tool")
+    # Set by the CLI so the final pytest configuration can be checked for
+    # parallelism overrides coming from PYTEST_ADDOPTS or pytest.ini.
+    group.addoption(
+        "--toffee-expected-workers", type=int, default=None, help=argparse.SUPPRESS
+    )
+
+
+# These pytest modes inspect or dry-run collection instead of executing tests.
+# Starting a coverage transaction would create an output directory and then
+# fail to commit because no complete test phases exist.
+_INFORMATION_OPTIONS = (
+    "collectonly", "showfixtures", "show_fixtures_per_test", "markers",
+    "setupplan", "setuponly", "setupshow", "help", "version",
+)
+
+
+def _pytest_information_mode(config) -> bool:
+    return any(bool(getattr(config.option, name, False)) for name in _INFORMATION_OPTIONS)
+
+
+def _validate_worker_configuration(config) -> None:
+    """Reject parallelism overrides that could execute a test more than once.
+
+    The CLI owns ``-n``/``--dist``/``--max-worker-restart``. ``PYTEST_ADDOPTS``
+    and ``pytest.ini`` are applied before the CLI arguments, so they normally
+    lose to the CLI options; however, a serial run (``--workers 1``) passes no
+    xdist flags at all and an addopts ``-n N --dist=each`` can silently enable
+    duplicate execution. Check the final parsed configuration instead of
+    trying to inspect every configuration source.
+    """
+
+    # xdist workers inherit the option but do not own worker scheduling;
+    # only the controller sees the final numprocesses/dist configuration.
+    if hasattr(config, "workerinput"):
+        return
+    expected = config.getoption("toffee_expected_workers")
+    if expected is None:
+        return
+    actual = getattr(config.option, "numprocesses", None)
+    if expected == 1:
+        if actual not in (None, 0, 1):
+            raise pytest.UsageError(
+                "toffee run --workers 1 requires a serial pytest run, but the "
+                f"final configuration uses numprocesses={actual!r}. Remove "
+                "-n/--numprocesses from PYTEST_ADDOPTS or pytest.ini addopts."
+            )
+    elif actual != expected:
+        raise pytest.UsageError(
+            f"toffee run --workers {expected} requires exactly {expected} xdist "
+            f"worker(s), but the final configuration uses numprocesses={actual!r}. "
+            "Remove the override from PYTEST_ADDOPTS or pytest.ini addopts."
+        )
+    if actual in (None, 0):
+        return
+    if actual > 1:
+        dist = getattr(config.option, "dist", None)
+        if dist != "load":
+            raise pytest.UsageError(
+                "toffee run requires --dist=load so each test executes once, but "
+                f"the final configuration uses dist={dist!r}. Remove the override "
+                "from PYTEST_ADDOPTS or pytest.ini addopts."
+            )
+    restart = getattr(config.option, "maxworkerrestart", None)
+    if restart is not None:
+        try:
+            restart = int(restart)
+        except (TypeError, ValueError):
+            pass
+    if restart not in (None, 0):
+        raise pytest.UsageError(
+            "toffee run requires --max-worker-restart=0, but the final "
+            f"configuration uses --max-worker-restart={restart}. Remove the "
+            "override from PYTEST_ADDOPTS or pytest.ini addopts."
+        )
 
 
 def pytest_configure(config):
     config.addinivalue_line("markers", "toffee_functional_coverage(enabled): enable or pause automatic functional sampling for this test; native DUT collection is unaffected")
-    if config.getoption("toffee_output") and not config.option.collectonly:
+    if config.getoption("toffee_output") and not _pytest_information_mode(config):
+        _validate_worker_configuration(config)
         plugin = _ExecutionCoverage(config)
         config._toffee_managed_coverage = plugin
         config.pluginmanager.register(plugin, "toffee-managed-coverage")

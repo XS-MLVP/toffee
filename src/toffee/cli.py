@@ -12,6 +12,18 @@ import sys
 from uuid import uuid4
 
 
+# Pytest modes that only inspect or collect tests. They must never start the
+# managed coverage transaction, create an output directory, or commit a manifest.
+_PYTEST_INFORMATION_OPTIONS = frozenset({
+    "--collect-only", "--co", "--fixtures", "--fixtures-per-test", "--markers",
+    "--setup-plan", "--setup-only", "--setup-show", "--help", "-h", "--version",
+})
+
+
+def _pytest_information_mode(arguments: list[str]) -> bool:
+    return any(argument in _PYTEST_INFORMATION_OPTIONS for argument in arguments)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="toffee")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -67,18 +79,23 @@ def main(argv: list[str] | None = None) -> int:
         datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid4().hex[:8])).resolve()
     if output.exists():
         parser.error(f"output must be a new directory: {output}")
-    command = [sys.executable, "-m", "pytest", "-p", "toffee._pytest_plugin",
-               f"--toffee-output={output}"]
+    pytest_arguments = forwarded[1:] if forwarded[:1] == ["--"] else forwarded
+    information_mode = _pytest_information_mode(pytest_arguments)
+    command = [sys.executable, "-m", "pytest", "-p", "toffee._pytest_plugin"]
+    if not information_mode:
+        command.append(f"--toffee-output={output}")
+        command.append(f"--toffee-expected-workers={args.workers}")
     if args.workers > 1:
         command += ["-p", "xdist", "-n", str(args.workers), "--dist=load",
                     "--max-worker-restart=0"]
-    if args.keep_coverage_inputs:
-        command.append("--toffee-keep-coverage-inputs")
-    if args.export_coverage_json:
-        command.append("--toffee-export-coverage-json")
-    if args.native_coverage_tool:
-        command.append(f"--toffee-native-coverage-tool={args.native_coverage_tool}")
-    command += forwarded[1:] if forwarded[:1] == ["--"] else forwarded
+    if not information_mode:
+        if args.keep_coverage_inputs:
+            command.append("--toffee-keep-coverage-inputs")
+        if args.export_coverage_json:
+            command.append("--toffee-export-coverage-json")
+        if args.native_coverage_tool:
+            command.append(f"--toffee-native-coverage-tool={args.native_coverage_tool}")
+    command += pytest_arguments
     env = os.environ.copy()
     # Also support python -m toffee from an uninstalled source checkout.
     source = str(Path(__file__).resolve().parents[1])

@@ -6,9 +6,11 @@ import argparse
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import re
 import shutil
+import tempfile
 from typing import Any, Iterable, Mapping, Sequence
 
 from .coverage import CoverageDatabase
@@ -18,6 +20,113 @@ from .coverage.rtl import _coverview
 
 
 REPORT_SCHEMA_VERSION = 1
+
+_SITE_MARKER = ".xreactor-coverage-site"
+_SITE_MARKER_TEXT = "toffee unified coverage site v1\n"
+_TEMPLATE_DIR = Path(__file__).with_name("templates")
+_COVERVIEW_VENDOR = _coverview._VENDOR
+
+
+def _same_file(left: Path, right: Path) -> bool:
+    """Return True when both paths refer to one file, including hard and symbolic links."""
+    try:
+        if os.path.samefile(left, right):
+            return True
+    except OSError:
+        pass
+    else:
+        return False
+    return left.resolve() == right.resolve()
+
+
+def _template_files(template: str | Path | None = None) -> list[Path]:
+    files = [path for path in _TEMPLATE_DIR.iterdir() if path.is_file()]
+    if template is not None:
+        candidate = Path(template)
+        if not any(_same_file(candidate, path) for path in files):
+            files.append(candidate)
+    return files
+
+
+def _vendor_files() -> list[Path]:
+    return [path for path in _COVERVIEW_VENDOR.rglob("*") if path.is_file()]
+
+
+def _protected_report_files(template: str | Path | None = None) -> list[Path]:
+    return [*_template_files(template), *_vendor_files()]
+
+
+def _coverview_source_files(
+    coverview_inputs: Sequence[tuple[str, str | Path]],
+    line_coverage: Sequence[tuple[str, str | Path]],
+    root: Path | None,
+    maps: Sequence[tuple[Any, Path]],
+) -> list[Path]:
+    """Resolve the sources a Coverview bundle would read, without writing anything."""
+    names: list[str] = []
+    for _, path in coverview_inputs:
+        for key in _coverview.point_counts(Path(path)):
+            filename = _coverview.point_fields(key).get(b"f", b"").decode("utf-8", errors="replace")
+            if filename:
+                names.append(filename)
+    for _, path in line_coverage:
+        names.extend(_read_lcov(Path(path)))
+    files: list[Path] = []
+    for name in names:
+        _, source = _coverview._resolve_source(name, root, maps)
+        if source is None:
+            candidate = Path(name)
+            if candidate.is_absolute() and candidate.is_file():
+                source = candidate
+        if source is not None:
+            files.append(source)
+    return list(dict.fromkeys(files))
+
+
+def _validate_file_output(
+    destination: str | Path,
+    *,
+    inputs: Sequence[str | Path],
+    template: str | Path | None = None,
+    source_files: Sequence[Path] = (),
+) -> Path:
+    """Reject a report file that would replace an input or a rendered resource."""
+    output = Path(destination)
+    for protected in (*inputs, *_protected_report_files(template), *source_files):
+        if _same_file(output, Path(protected)):
+            raise ValueError("a report output cannot replace an input file")
+    resolved = output.resolve()
+    for directory in (_TEMPLATE_DIR, _COVERVIEW_VENDOR):
+        if resolved.is_relative_to(directory.resolve()):
+            raise ValueError("a report output cannot be written inside report templates or vendored resources")
+    return output
+
+
+def _validate_site_output(
+    directory: str | Path,
+    *,
+    inputs: Sequence[str | Path],
+    source_directories: Sequence[Path | None] = (),
+) -> Path:
+    """Reject a site destination that would replace or contain protected files."""
+    site = Path(directory)
+    if site.is_symlink():
+        raise ValueError("the generated site directory must not be a symbolic link")
+    if site.exists() and not site.is_dir():
+        raise ValueError("the generated site directory must be a directory")
+    resolved = site.resolve()
+    for path in inputs:
+        if Path(path).resolve().is_relative_to(resolved):
+            raise ValueError("report inputs must be outside the generated site directory")
+    for source in source_directories:
+        if source is not None and source.resolve().is_relative_to(resolved):
+            raise ValueError("Coverview source directories must be outside the generated site directory")
+    for protected in (_TEMPLATE_DIR, _COVERVIEW_VENDOR):
+        protected_root = protected.resolve()
+        if (resolved == protected_root or resolved.is_relative_to(protected_root)
+                or protected_root.is_relative_to(resolved)):
+            raise ValueError("the generated site directory must not overlap report templates or vendored resources")
+    return site
 
 
 def _percentage(hit: int, found: int) -> float:
@@ -175,6 +284,9 @@ def render_unified_coverage_html(
         destination.exists() and template_path.exists() and destination.samefile(template_path)
     ):
         raise ValueError("report output cannot replace the HTML template")
+    for protected in _protected_report_files(template_path):
+        if _same_file(destination, protected):
+            raise ValueError("report output cannot replace a report template or vendored resource")
     document = template_path.read_text(encoding="utf-8")
     title = str(model.get("title", "Unified Coverage Report"))
     payload = navigation.script_json(model)
@@ -218,6 +330,11 @@ def generate_unified_coverage_report(
 ) -> Path:
     """Load coverage artifacts and generate one self-contained HTML report."""
 
+    _validate_file_output(
+        output,
+        inputs=(*functional_paths, *(path for _, path in line_coverage)),
+        template=template,
+    )
     functional = load_functional_coverage(functional_paths)
     line_reports = [parse_lcov(path, name=name) for name, path in line_coverage]
     if functional is None and not line_reports and not rtl_coverage and not (native_reports or native_viewers):
@@ -238,17 +355,53 @@ def _site_slug(value: str) -> str:
     return f"{readable[:48]}-{sha256(value.encode('utf-8')).hexdigest()[:8]}"
 
 
-def _prepare_site(directory: Path) -> None:
-    marker = directory / ".xreactor-coverage-site"
-    if directory.exists() and any(directory.iterdir()):
-        if not marker.is_file():
-            raise FileExistsError(
-                f"refusing to replace non-Toffee directory {directory}; "
-                "choose an empty output directory"
-            )
-        shutil.rmtree(directory)
-    directory.mkdir(parents=True, exist_ok=True)
-    marker.write_text("toffee unified coverage site v1\n", encoding="utf-8")
+def _valid_site_marker(directory: Path) -> bool:
+    marker = directory / _SITE_MARKER
+    if marker.is_symlink() or not marker.is_file():
+        return False
+    try:
+        return marker.read_text(encoding="utf-8") == _SITE_MARKER_TEXT
+    except (OSError, UnicodeError):
+        return False
+
+
+def _prepare_site(directory: Path) -> Path:
+    """Create a staging directory that replaces a verified Toffee site on commit."""
+    directory = Path(directory)
+    if directory.is_symlink():
+        raise FileExistsError(
+            f"refusing to replace symbolic-link directory {directory}; "
+            "choose an empty output directory"
+        )
+    if directory.exists() and not directory.is_dir():
+        raise FileExistsError(
+            f"refusing to replace non-directory {directory}; choose an empty output directory"
+        )
+    if directory.exists() and any(directory.iterdir()) and not _valid_site_marker(directory):
+        raise FileExistsError(
+            f"refusing to replace non-Toffee directory {directory}; "
+            "choose an empty output directory"
+        )
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".{directory.name}.staging-", dir=directory.parent))
+    (staging / _SITE_MARKER).write_text(_SITE_MARKER_TEXT, encoding="utf-8")
+    return staging
+
+
+def _commit_site(staging: Path, directory: Path) -> None:
+    """Swap a fully rendered staging directory into place without deleting it first."""
+    backup = staging.parent / f"{staging.name}.old"
+    try:
+        if directory.exists() or directory.is_symlink():
+            os.replace(directory, backup)
+        os.replace(staging, directory)
+    except BaseException:
+        if (backup.exists() or backup.is_symlink()) and not directory.exists():
+            os.replace(backup, directory)
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    if backup.exists() or backup.is_symlink():
+        shutil.rmtree(backup, ignore_errors=True)
 
 
 def _site_page(title: str, body: str, *, root_prefix: str, section: str) -> str:
@@ -452,18 +605,23 @@ def generate_unified_coverage_site(
     preventing accidental deletion of an unrelated directory.
     """
 
+    root = Path(output_dir)
+    source_root, maps = _coverview.source_directories(coverview_source_root, coverview_source_maps)
+    _validate_site_output(
+        root,
+        inputs=(
+            *functional_paths,
+            *(path for _, path in line_coverage),
+            *(path for _, path in coverview_inputs),
+            *_protected_report_files(),
+        ),
+        source_directories=(source_root, *(path for _, path in maps)),
+    )
     functional = load_functional_coverage(functional_paths)
     links = navigation.native_links(native_reports, native_viewers)
     if functional is None and not line_coverage and not rtl_coverage and not links and not coverview_inputs:
         raise ValueError("at least one functional or line-coverage input, or an RTL summary, is required")
-    root = Path(output_dir)
     resolved_site = root.resolve()
-    source_root, maps = _coverview.source_directories(coverview_source_root, coverview_source_maps)
-    if any(directory is not None and directory.is_relative_to(resolved_site)
-           for directory in (source_root, *(path for _, path in maps))):
-        raise ValueError("Coverview source directories must be outside the generated site directory")
-    if any(Path(path).resolve().is_relative_to(resolved_site) for _, path in (*coverview_inputs, *line_coverage)):
-        raise ValueError("Verilator DAT and LCOV inputs must be outside the generated site directory")
     coverview_reports = []
     for name, path in coverview_inputs:
         report = _coverview.from_dat(Path(path), name=name, root=source_root, maps=maps, site=resolved_site)
@@ -477,123 +635,129 @@ def generate_unified_coverage_site(
     has_coverview = any(report is not None for _, report in coverview_reports)
     if has_coverview or any(lcov_viewers):
         viewer = _coverview.viewer_template()
-    _prepare_site(root)
-    assets = root / "assets"
-    assets.mkdir()
-    templates = Path(__file__).with_name("templates")
-    (assets / "site.css").write_text("\n".join((templates / name).read_text(encoding="utf-8")
-                                               for name in ("coverage_site.css", "coverage_navigation.css")),
-                                     encoding="utf-8")
-    shutil.copyfile(templates / "coverage_interaction.js", assets / "interaction.js")
+    site = root
+    root = _prepare_site(site)
+    try:
+        assets = root / "assets"
+        assets.mkdir()
+        templates = Path(__file__).with_name("templates")
+        (assets / "site.css").write_text("\n".join((templates / name).read_text(encoding="utf-8")
+                                                   for name in ("coverage_site.css", "coverage_navigation.css")),
+                                         encoding="utf-8")
+        shutil.copyfile(templates / "coverage_interaction.js", assets / "interaction.js")
 
-    if functional is not None:
-        for group in functional["groups"]:
-            slug = _site_slug(group["instance"])
-            relative = f"groups/{slug}/index.html"
-            group_root = root / "functional" / "groups" / slug
-            point_schema = {
-                item["name"]: item for item in group["schema"]["points"]
-            }
-            cross_schema = {
-                item["name"]: item for item in group["schema"].get("crosses", ())
-            }
-            for item in group["points"]:
+        if functional is not None:
+            for group in functional["groups"]:
+                slug = _site_slug(group["instance"])
+                relative = f"groups/{slug}/index.html"
+                group_root = root / "functional" / "groups" / slug
+                point_schema = {
+                    item["name"]: item for item in group["schema"]["points"]
+                }
+                cross_schema = {
+                    item["name"]: item for item in group["schema"].get("crosses", ())
+                }
+                for item in group["points"]:
+                    _write_site_page(
+                        group_root / "points" / f'{_site_slug(item["name"])}.html',
+                        f'{group["instance"]} · point · {item["name"]}',
+                        _functional_item_page(
+                            item, point_schema[item["name"]], kind="point", origins=group.get("origins")
+                        ),
+                        root_prefix="../../../../",
+                    )
+                for item in group.get("crosses", ()):
+                    _write_site_page(
+                        group_root / "crosses" / f'{_site_slug(item["name"])}.html',
+                        f'{group["instance"]} · cross · {item["name"]}',
+                        _functional_item_page(
+                            item, cross_schema[item["name"]], kind="cross", origins=group.get("origins")
+                        ),
+                        root_prefix="../../../../",
+                    )
                 _write_site_page(
-                    group_root / "points" / f'{_site_slug(item["name"])}.html',
-                    f'{group["instance"]} · point · {item["name"]}',
-                    _functional_item_page(
-                        item, point_schema[item["name"]], kind="point", origins=group.get("origins")
-                    ),
-                    root_prefix="../../../../",
-                )
-            for item in group.get("crosses", ()):
-                _write_site_page(
-                    group_root / "crosses" / f'{_site_slug(item["name"])}.html',
-                    f'{group["instance"]} · cross · {item["name"]}',
-                    _functional_item_page(
-                        item, cross_schema[item["name"]], kind="cross", origins=group.get("origins")
-                    ),
-                    root_prefix="../../../../",
+                    root / "functional" / relative,
+                    f"Functional · {group['instance']}",
+                    _functional_group_page(group),
+                    root_prefix="../../../",
                 )
             _write_site_page(
-                root / "functional" / relative,
-                f"Functional · {group['instance']}",
-                _functional_group_page(group),
-                root_prefix="../../../",
+                root / "functional" / "index.html",
+                "Functional coverage",
+                navigation.group_directory(functional, lambda name: f"groups/{_site_slug(name)}/index.html"),
+                root_prefix="../",
             )
-        _write_site_page(
-            root / "functional" / "index.html",
-            "Functional coverage",
-            navigation.group_directory(functional, lambda name: f"groups/{_site_slug(name)}/index.html"),
-            root_prefix="../",
-        )
-    else:
-        _write_site_page(
-            root / "functional" / "index.html",
-            "Functional coverage",
-            '<p class="muted">No functional coverage input.</p>',
-            root_prefix="../",
-        )
-
-    line_rows: list[str] = []
-    for index, (report, detail) in enumerate(zip(line_reports, lcov_viewers), start=1):
-        name = report["name"]
-        slug = _site_slug(name)
-        directory = root / "line" / f"{index}-{slug}"
-        directory.mkdir(parents=True)
-        body = '<p><a href="../index.html">← RTL &amp; line coverage</a></p>'
-        if detail is None:
-            body += '<p>No per-line records were provided for this LCOV dataset.</p>'
         else:
-            (directory / "source.html").write_text(_coverview.render_report(viewer, detail), encoding="utf-8")
-            body += _coverview_entry("source.html", detail)
-            skipped = len(report["files"]) - detail.source_files
-            if skipped:
-                body += f'<p>Files with summary counts only: {skipped}. Their counts are listed below.</p>'
-        _write_site_page(directory / "index.html", name, body + _single_lcov([report]),
-                         root_prefix="../../", section="rtl")
-        line_rows.append(
-            f'<tr><td><a href="{directory.name}/index.html">{_escape_html(name)}</a></td>'
-            f'<td>{report["line_coverage"]:.2f}%</td><td>{report["lines_hit"]}</td>'
-            f'<td>{report["lines_found"]}</td><td>{len(report["files"])}</td></tr>'
-        )
-    line_body = navigation.native_section(rtl_coverage, links, prefix="../")
-    if coverview_reports:
-        directory = root / "line" / "coverview"
-        if has_coverview:
-            directory.mkdir(parents=True)
-        entries = []
-        for index, (name, report) in enumerate(coverview_reports, start=1):
-            entries.append(f'<h3>{_escape_html(name)}</h3>')
-            if report is None:
-                entries.append('<p>No Verilator RTL coverage points with a source location.</p>')
-                continue
-            filename = f"{index}-{_site_slug(name)}.html"
-            (directory / filename).write_text(_coverview.render_report(viewer, report), encoding="utf-8")
-            entries.append(_coverview_entry(f"coverview/{filename}", report))
-        line_body += ('<section id="coverview"><h2>Verilator source coverage</h2>'
-                      '<p>Source lines are counted once using the recorded line and branch spans. '
-                      'Individual branch outcomes are shown separately.</p>' + ''.join(entries) + '</section>')
-    line_body += _rtl_summary(rtl_coverage)
-    line_body += '<section id="lcov"><h2>LCOV line coverage</h2>'
-    if line_rows:
-        line_body += (
-            '<p class="muted">Select a provider and source file for execution counts and missed-line navigation.</p>'
-            '<div class="table-scroll"><table><thead><tr><th>Provider</th><th>Coverage</th><th>Hit</th>'
-            '<th>Found</th><th>Files</th></tr></thead><tbody>'
-            + "".join(line_rows)
-            + "</tbody></table></div>"
-        )
-    else:
-        line_body += '<p class="muted">No LCOV tracefile input.</p>'
-    _write_site_page(
-        root / "line" / "index.html", "RTL & line coverage", line_body + '</section>', root_prefix="../", section="rtl"
-    )
+            _write_site_page(
+                root / "functional" / "index.html",
+                "Functional coverage",
+                '<p class="muted">No functional coverage input.</p>',
+                root_prefix="../",
+            )
 
-    overview = navigation.overview(functional, line_reports, rtl_coverage, links, site=True,
-                                   has_coverview=has_coverview)
-    _write_site_page(root / "index.html", title, overview, root_prefix="", section="overview")
-    return root / "index.html"
+        line_rows: list[str] = []
+        for index, (report, detail) in enumerate(zip(line_reports, lcov_viewers), start=1):
+            name = report["name"]
+            slug = _site_slug(name)
+            directory = root / "line" / f"{index}-{slug}"
+            directory.mkdir(parents=True)
+            body = '<p><a href="../index.html">← RTL &amp; line coverage</a></p>'
+            if detail is None:
+                body += '<p>No per-line records were provided for this LCOV dataset.</p>'
+            else:
+                (directory / "source.html").write_text(_coverview.render_report(viewer, detail), encoding="utf-8")
+                body += _coverview_entry("source.html", detail)
+                skipped = len(report["files"]) - detail.source_files
+                if skipped:
+                    body += f'<p>Files with summary counts only: {skipped}. Their counts are listed below.</p>'
+            _write_site_page(directory / "index.html", name, body + _single_lcov([report]),
+                             root_prefix="../../", section="rtl")
+            line_rows.append(
+                f'<tr><td><a href="{directory.name}/index.html">{_escape_html(name)}</a></td>'
+                f'<td>{report["line_coverage"]:.2f}%</td><td>{report["lines_hit"]}</td>'
+                f'<td>{report["lines_found"]}</td><td>{len(report["files"])}</td></tr>'
+            )
+        line_body = navigation.native_section(rtl_coverage, links, prefix="../")
+        if coverview_reports:
+            directory = root / "line" / "coverview"
+            if has_coverview:
+                directory.mkdir(parents=True)
+            entries = []
+            for index, (name, report) in enumerate(coverview_reports, start=1):
+                entries.append(f'<h3>{_escape_html(name)}</h3>')
+                if report is None:
+                    entries.append('<p>No Verilator RTL coverage points with a source location.</p>')
+                    continue
+                filename = f"{index}-{_site_slug(name)}.html"
+                (directory / filename).write_text(_coverview.render_report(viewer, report), encoding="utf-8")
+                entries.append(_coverview_entry(f"coverview/{filename}", report))
+            line_body += ('<section id="coverview"><h2>Verilator source coverage</h2>'
+                          '<p>Source lines are counted once using the recorded line and branch spans. '
+                          'Individual branch outcomes are shown separately.</p>' + ''.join(entries) + '</section>')
+        line_body += _rtl_summary(rtl_coverage)
+        line_body += '<section id="lcov"><h2>LCOV line coverage</h2>'
+        if line_rows:
+            line_body += (
+                '<p class="muted">Select a provider and source file for execution counts and missed-line navigation.</p>'
+                '<div class="table-scroll"><table><thead><tr><th>Provider</th><th>Coverage</th><th>Hit</th>'
+                '<th>Found</th><th>Files</th></tr></thead><tbody>'
+                + "".join(line_rows)
+                + "</tbody></table></div>"
+            )
+        else:
+            line_body += '<p class="muted">No LCOV tracefile input.</p>'
+        _write_site_page(
+            root / "line" / "index.html", "RTL & line coverage", line_body + '</section>', root_prefix="../", section="rtl"
+        )
+
+        overview = navigation.overview(functional, line_reports, rtl_coverage, links, site=True,
+                                       has_coverview=has_coverview)
+        _write_site_page(root / "index.html", title, overview, root_prefix="", section="overview")
+        _commit_site(root, site)
+    except BaseException:
+        shutil.rmtree(root, ignore_errors=True)
+        raise
+    return site / "index.html"
 
 
 def _coverview_entry(href: str, report: _coverview.CoverviewReport) -> str:
@@ -750,29 +914,49 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ValueError as error:
         parser.error(str(error))
     sources = [*args.functional, *args.rtl_data, *(path for _, path in args.line_coverage)]
-    if args.output is not None:
-        sources.append(args.template or Path(__file__).with_name("templates") / "unified_coverage.html")
     sources.extend(file for path in args.rtl_data if path.is_dir()
                    for file in rtl_data.metric_paths(path).values() if file.exists())
     for option, _, _ in adapters:
         sources.extend(path for _, path in getattr(args, option.replace("-", "_")))
-    for destination in (args.output, args.rtl_output):
-        if destination and any(destination.resolve() == path.resolve() for path in sources):
-            parser.error("a report output cannot replace an input file")
-    if args.site and any(path.resolve().is_relative_to(args.site.resolve()) for path in sources):
-        parser.error("report inputs must be outside the generated site directory")
-    if args.rtl_output is not None:
-        summary = args.rtl_output.resolve()
-        if summary.exists() or args.rtl_output.is_symlink():
-            parser.error("--rtl-output must be a new JSON file")
-        if args.site:
-            site = args.site.resolve()
-            if summary.is_relative_to(site) or site.is_relative_to(summary):
-                parser.error("--rtl-output must be outside the generated site directory")
-        if args.output:
-            html = args.output.resolve()
-            if html.is_relative_to(summary) or summary.is_relative_to(html):
-                parser.error("--output and --rtl-output must be separate files")
+    try:
+        source_root, maps = _coverview.source_directories(
+            args.coverview_source_root, args.coverview_source_map)
+        source_files = (
+            _coverview_source_files(args.verilator_dat, args.line_coverage, source_root, maps)
+            if args.output is not None or args.rtl_output is not None else []
+        )
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    try:
+        if args.output is not None:
+            if args.site is not None:
+                html, site = args.output.resolve(), args.site.resolve()
+                if html == site or html.is_relative_to(site) or site.is_relative_to(html):
+                    parser.error("--output must be outside the generated site directory")
+            _validate_file_output(
+                args.output, inputs=sources, template=args.template, source_files=source_files)
+        if args.rtl_output is not None:
+            _validate_file_output(
+                args.rtl_output, inputs=sources, template=args.template, source_files=source_files)
+            summary = args.rtl_output.resolve()
+            if summary.exists() or args.rtl_output.is_symlink():
+                parser.error("--rtl-output must be a new JSON file")
+            if args.site:
+                site = args.site.resolve()
+                if summary.is_relative_to(site) or site.is_relative_to(summary):
+                    parser.error("--rtl-output must be outside the generated site directory")
+            if args.output:
+                html = args.output.resolve()
+                if html.is_relative_to(summary) or summary.is_relative_to(html):
+                    parser.error("--output and --rtl-output must be separate files")
+        if args.site is not None:
+            _validate_site_output(
+                args.site,
+                inputs=(*sources, *_protected_report_files(args.template)),
+                source_directories=(source_root, *(path for _, path in maps)),
+            )
+    except ValueError as error:
+        parser.error(str(error))
     try:
         rtl_reports = [dataset for path in args.rtl_data for dataset in rtl_data.read_report(path)]
         for option, adapter, _ in adapters:

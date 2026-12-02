@@ -33,6 +33,10 @@ class DriverIncompleteError(RuntimeError):
     """An accepted request was still awaiting completion when its driver closed."""
 
 
+class DriverClosedError(RuntimeError):
+    """The driver is closed; no further accepted transfers can be received."""
+
+
 class AsyncDriver(SignalDriver[RequestT], Generic[RequestT, ResponseT]):
     """Submit input transactions without waiting for acceptance or response.
 
@@ -67,11 +71,14 @@ class AsyncDriver(SignalDriver[RequestT], Generic[RequestT, ResponseT]):
         self._pending: deque[XTransfer[RequestT, Any]] = deque()
         self._worker: asyncio.Task[None] | None = None
         self._started = False
+        self._closed = False
         self._failure: BaseException | None = None
         self._failure_observed = False
         self._closing = False
         self._serial_current: XTransfer[RequestT, Any] | None = None
         self._accept_only: set[int] = set()
+        self._recv_waiters = 0
+        self._recv_waiter_futures: set[asyncio.Future[Any]] = set()
         self._cleanup_errors: list[BaseException] = []
 
     def start(self, execution: Any) -> AsyncDriver[RequestT, ResponseT]:
@@ -85,7 +92,12 @@ class AsyncDriver(SignalDriver[RequestT], Generic[RequestT, ResponseT]):
             raise RuntimeError("async driver is already started")
         if self._failure is not None:
             raise RuntimeError("failed async driver cannot be restarted") from self._failure
+        if self._closed or self._closing:
+            raise RuntimeError("closed async driver cannot be restarted")
         self._claim()
+        while not self._accepted.empty():
+            self._accepted.get_nowait()
+            self._accepted.task_done()
         self._closing = False
         self._started = True
 
@@ -143,23 +155,50 @@ class AsyncDriver(SignalDriver[RequestT], Generic[RequestT, ResponseT]):
         return transfer
 
     async def recv_accepted(self) -> XTransfer[RequestT, ResponseT]:
+        loop = asyncio.get_running_loop()
         while True:
             if self._failure is not None:
                 self._failure_observed = True
                 raise self._failure
-            item = await self._accepted.get()
-            self._accepted.task_done()
-            if isinstance(item, _DriverError):
+            if self._closing:
+                raise self._closed_error()
+            if self._accepted.empty():
+                # Every blocked consumer owns a future, so close/failure can
+                # wake all of them without relying on a sentinel chain.
+                waiter: asyncio.Future[XTransfer[RequestT, ResponseT] | _DriverError] = (
+                    loop.create_future()
+                )
+                self._recv_waiter_futures.add(waiter)
+                self._recv_waiters += 1
+                try:
+                    item = await waiter
+                finally:
+                    self._recv_waiters -= 1
+                    self._recv_waiter_futures.discard(waiter)
+            else:
+                item = self._accepted.get_nowait()
+                self._accepted.task_done()
+            # A pending close may have woken this waiter with a close signal;
+            # re-check state so a real failure is never masked by that wake-up.
+            if self._failure is not None:
                 self._failure_observed = True
+                raise self._failure
+            if isinstance(item, _DriverError):
                 raise item.error
+            if self._closing:
+                raise self._closed_error()
             if item.state is TransferState.PROCESSING:
                 return item
 
     def retire(self, transfer: XTransfer[RequestT, Any]) -> None:
         self._outstanding.pop(transfer.sequence_id, None)
         self._accept_only.discard(transfer.sequence_id)
-        if transfer.state is TransferState.FAILED and self._failure is None:
-            self._failure = transfer.error
+        if transfer.state is TransferState.FAILED:
+            if self._failure is None:
+                self._failure = transfer.error
+            # A response-side failure must also release consumers waiting on
+            # an already empty accepted stream.
+            self._wake_recv_waiters(self._failure)
         if transfer in self._pending:
             self._pending.remove(transfer)
         task = self._tasks.get(transfer.sequence_id)
@@ -215,11 +254,23 @@ class AsyncDriver(SignalDriver[RequestT], Generic[RequestT, ResponseT]):
             event = await self._control.run(self._drive_one, transfer.request)
             if not transfer.done():
                 accept_only = transfer.sequence_id in self._accept_only
-                if not accept_only and self._accepted.full():
-                    raise RuntimeError(f"{self.name} accepted stream is full")
-                transfer.mark_processing(event)
+                waiter = None
+                if not accept_only:
+                    waiter = self._claim_recv_waiter()
+                    if waiter is None and self._accepted.full():
+                        raise RuntimeError(f"{self.name} accepted stream is full")
+                try:
+                    transfer.mark_processing(event)
+                except BaseException:
+                    # The handoff slot was already claimed; put it back so the
+                    # failure path wakes this waiter instead of stranding it.
+                    if waiter is not None and not waiter.done():
+                        self._recv_waiter_futures.add(waiter)
+                    raise
                 if accept_only:
                     transfer.complete(event, event)
+                elif waiter is not None:
+                    waiter.set_result(transfer)
                 else:
                     self._accepted.put_nowait(transfer)
         except asyncio.CancelledError:
@@ -240,8 +291,11 @@ class AsyncDriver(SignalDriver[RequestT], Generic[RequestT, ResponseT]):
             or any(not task.done() for task in self._tasks.values())
         ):
             raise RuntimeError("async driver has active input work; await aclose()")
-        errors = self._terminate_transfers()
-        self._release()
+        errors: list[BaseException] = []
+        try:
+            errors = self._terminate_transfers()
+        finally:
+            self._release()
         raise_cleanup_errors(f"{self.name}: close failures", errors)
 
     async def aclose(self) -> None:
@@ -249,31 +303,68 @@ class AsyncDriver(SignalDriver[RequestT], Generic[RequestT, ResponseT]):
 
     async def _close_async(self, primary: BaseException | None = None) -> None:
         self._closing = True
+        # Release blocked consumers before waiting for input cleanup. A task
+        # that delays or ignores cancellation must not strand them.
+        self._wake_recv_waiters(
+            self._failure if self._failure is not None else self._closed_error()
+        )
         tasks = tuple(self._tasks.values())
         worker = self._worker
         self._started = False
-        errors = self._terminate_transfers(primary)
-        for task in tasks:
-            task.cancel()
-        if worker is not None and not worker.done():
-            worker.cancel()
-            tasks = (*tasks, worker)
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        errors.extend(self._cleanup_errors)
-        self._cleanup_errors.clear()
-        self._worker = None
-        self._release()
+        errors: list[BaseException] = []
+        try:
+            errors = self._terminate_transfers(primary)
+            for task in tasks:
+                task.cancel()
+            if worker is not None and not worker.done():
+                worker.cancel()
+                tasks = (*tasks, worker)
+            if tasks:
+                results = await asyncio.gather(*tasks, return_exceptions=True)
+                for result in results:
+                    if isinstance(result, asyncio.CancelledError):
+                        continue
+                    if isinstance(result, BaseException):
+                        errors.append(result)
+            errors.extend(self._cleanup_errors)
+        finally:
+            # Cancellation or an unexpected cleanup failure must still close
+            # the stream and wake every blocked recv_accepted() consumer.
+            self._cleanup_errors.clear()
+            self._worker = None
+            self._release()
         raise_cleanup_errors(f"{self.name}: body and cleanup failures", errors, primary)
 
     def _release(self) -> None:
         self._started = False
+        self._closing = True
+        self._closed = True
         self._pending.clear()
         self._tasks.clear()
         super().close()
         while not self._accepted.empty():
             self._accepted.get_nowait()
             self._accepted.task_done()
+        self._wake_recv_waiters(
+            self._failure if self._failure is not None else self._closed_error()
+        )
+
+    def _closed_error(self) -> DriverClosedError:
+        return DriverClosedError(f"{self.name}: async driver is closed")
+
+    def _claim_recv_waiter(self) -> asyncio.Future[Any] | None:
+        while self._recv_waiter_futures:
+            waiter = self._recv_waiter_futures.pop()
+            if not waiter.done():
+                return waiter
+        return None
+
+    def _wake_recv_waiters(self, error: BaseException) -> None:
+        waiters = tuple(self._recv_waiter_futures)
+        self._recv_waiter_futures.clear()
+        for waiter in waiters:
+            if not waiter.done():
+                waiter.set_result(_DriverError(error))
 
     def _terminate_transfers(self, primary: BaseException | None = None) -> list[BaseException]:
         errors: list[BaseException] = []
@@ -302,8 +393,7 @@ class AsyncDriver(SignalDriver[RequestT], Generic[RequestT, ResponseT]):
             self._failure_observed = False
         for outstanding in tuple(self._outstanding.values()):
             outstanding.fail(self._failure)
-        if not self._accepted.full():
-            self._accepted.put_nowait(_DriverError(self._failure))
+        self._wake_recv_waiters(self._failure)
 
     def _on_failure_observed(
         self, transfer: XTransfer[RequestT, Any], error: BaseException

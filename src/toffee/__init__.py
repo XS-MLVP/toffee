@@ -58,7 +58,9 @@ from .data import (
     split_packed,
 )
 from .arrays import ArrayValue, SignalArray
-from .async_drivers import AsyncDriver, AsyncSingleCycleDriver, DriverIncompleteError
+from .async_drivers import (
+    AsyncDriver, AsyncSingleCycleDriver, DriverClosedError, DriverIncompleteError,
+)
 from .sync_drivers import SyncDriver, SyncSingleCycleDriver
 from .staged_drivers import AsyncMultiCycleDriver, DriveStage, SyncMultiCycleDriver
 from .combinators import AllOf, AnyOf
@@ -196,6 +198,7 @@ __all__ = [
     "PythonPredicateTrigger",
     "QueueTrigger",
     "AsyncDriver",
+    "DriverClosedError",
     "DriverIncompleteError",
     "AsyncSingleCycleDriver",
     "AsyncMultiCycleDriver",

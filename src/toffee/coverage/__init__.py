@@ -272,6 +272,7 @@ class TransitionMatcher:
     values: tuple[Scalar, ...]
     overlap: bool = True
     _program: Any = field(init=False, repr=False, compare=False)
+    _failure: tuple[int, ...] | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         values = tuple(_validate_scalar(value) for value in self.values)
@@ -286,11 +287,35 @@ class TransitionMatcher:
         return TemporalSequence(Wait(source == self.values[0]),
                                 *(Next(source == value) for value in self.values[1:]))
 
+    def failure_table(self) -> tuple[int, ...]:
+        """KMP failure links shared by Python matching and native lowering.
+
+        For ``s >= 1``, ``failure[s]`` is the length of the longest proper
+        border of ``values[:s]`` (the standard prefix entry for ``values[:s]``).
+        A failed match in state ``s`` falls back to ``failure[s]`` and retries
+        the same sample. ``failure[0]`` is unused but fixed at zero.
+        """
+        table = self._failure
+        if table is None:
+            values = self.values
+            prefix = [0] * len(values)
+            border = 0
+            for index in range(1, len(values)):
+                while border and values[index] != values[border]:
+                    border = prefix[border - 1]
+                if values[index] == values[border]:
+                    border += 1
+                prefix[index] = border
+            table = (0, *prefix[:-1])
+            object.__setattr__(self, "_failure", table)
+        return table
+
     def advance(self, previous: tuple[_SequenceState, ...], value: Any, diagnostics=None
                 ) -> tuple[bool, tuple[_SequenceState, ...]]:
+        if not self.overlap:
+            return self._advance_kmp(previous, value, diagnostics)
         states = [replace(state) for state in previous]
-        if self.overlap or not states:
-            states.append(_SequenceState())
+        states.append(_SequenceState())
         program = self._program
         sample = SimpleNamespace(value=value)
         remaining = []
@@ -309,6 +334,51 @@ class TransitionMatcher:
         if diagnostics is not None:
             diagnostics["peak_active"] = max(diagnostics["peak_active"], len(remaining))
         return hit, tuple(remaining)
+
+    def _advance_kmp(self, previous: tuple[_SequenceState, ...], value: Any,
+                     diagnostics=None) -> tuple[bool, tuple[_SequenceState, ...]]:
+        """Leftmost non-overlapping transition matching via KMP failure links.
+
+        A completed match is dropped instead of seeding the next attempt, while
+        the sample that broke a partial match is retried through the failure
+        chain at its border and then at the first value.
+        """
+        steps = self._program.steps
+        n = len(steps)
+        sample = SimpleNamespace(value=value)
+        state = previous[0] if previous else None
+        index = state.index if state is not None else 0
+        active = 0 < index < n
+        if not active:
+            index = 0
+        started = completed = failed = False
+        failure = None
+        while True:
+            if bool(steps[index].condition.evaluate(sample)):
+                if index == 0:
+                    # A fallback from an active attempt to its first value is
+                    # still the same attempt; only an idle start is a new one.
+                    started = not active
+                index += 1
+                if index == n:
+                    completed = True
+                    index = 0
+                break
+            if index == 0:
+                # Only an established attempt can be discarded; an idle sample
+                # that misses the first value never started one.
+                failed = active
+                break
+            if failure is None:
+                failure = self.failure_table()
+            index = failure[index]
+        if diagnostics is not None:
+            diagnostics["started"] += int(started)
+            diagnostics["completed"] += int(completed)
+            diagnostics["failed"] += int(failed)
+            diagnostics["peak_active"] = max(diagnostics["peak_active"], int(index > 0))
+        states = (_SequenceState(index=index),) if index > 0 else ()
+        return completed, states
 
     def to_dict(self) -> dict[str, Any]:
         return {"type": "transition", "values": list(self.values), "overlap": self.overlap}

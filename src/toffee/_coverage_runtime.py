@@ -325,8 +325,30 @@ class _Collector:
                     self.native_pattern_ids[len(bins) + 1] = (point.name, named.name)
                     program = Sequence(Wait(compare(expr, "eq", matcher.values[0])),
                                        *(Next(compare(expr, "eq", value)) for value in matcher.values[1:]))
-                    spec.program = b._lower_program(program, None)
-                    spec.program.overlap = matcher.overlap
+                    compiled = b._lower_program(program, None)
+                    compiled.overlap = matcher.overlap
+                    if not matcher.overlap:
+                        kmp_kind = getattr(x, "XSequenceStepKind_KmpNext", None)
+                        if kmp_kind is None:
+                            raise NotImplementedError(
+                                "non-overlapping transition KMP requires an xcomm "
+                                "build with KmpNext support")
+                        failure = matcher.failure_table()
+                        steps = x.XSequenceStepVector()
+                        for step_index in range(len(compiled.steps)):
+                            source = compiled.steps[step_index]
+                            step = x.XSequenceStep()
+                            step.root = source.root
+                            if step_index == 0:
+                                step.kind = x.XSequenceStepKind_Wait
+                            else:
+                                step.kind = kmp_kind
+                                step.minimum = failure[step_index]
+                            step.maximum = 0
+                            step.cycles = 0
+                            steps.push_back(step)
+                        compiled.steps = steps
+                    spec.program = compiled
                 elif not isinstance(matcher, DefaultMatcher):
                     raise NotImplementedError(f"unsupported native matcher {type(matcher).__name__}")
                 bin_ids[(point.name, named.name)] = len(bins)

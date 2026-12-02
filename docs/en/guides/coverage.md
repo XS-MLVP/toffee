@@ -105,7 +105,10 @@ record policy. Descriptions appear in JSON and HTML without entering the samplin
 sampling phases. An intervening state prevents the match.
 
 Sliding overlap is enabled by default: three samples of 1 hit `Bin.transition(1, 1)` twice.
-With `overlap=False`, matching restarts at the sample after completion, giving one hit.
+With `overlap=False`, KMP failure fallback applies: successful matches do not overlap and the
+completing sample is not reused; a failed partial match falls back to its longest border, and the
+failing sample can still participate in a later match. For `Bin.transition(1, 2, 1, 2, 3)`, the
+stream `[1, 2, 1, 2, 1, 2, 3]` hits once; restarting only at the first value would miss it.
 `at_least` always describes a cumulative hit target. A three-sample hold can be expressed as
 `Bin.transition(1, 1, 1)`.
 
@@ -272,7 +275,8 @@ group.bind(
 ```
 
 - `overlap=False` is the default. Active matches reject new starts, and a completion sample is
-  not reused as a new start.
+  not reused as a new start. `Bin.transition(overlap=False)` is the KMP exception described
+  under [Adjacent transitions](#adjacent-transitions).
 - `overlap=True` requires an explicit positive `max_active` and supports only compiled
   Sequence/FSM patterns. An overlapping Sequence starts with Wait; every sample satisfying its
   start can create a match. This does not implicitly become edge detection.

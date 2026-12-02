@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, fields, is_dataclass
 from enum import Enum
 from typing import Any, Generic, Hashable, Literal, Protocol, Self, TypeVar
@@ -12,6 +13,7 @@ from typing import Any, Generic, Hashable, Literal, Protocol, Self, TypeVar
 from .events import LogicValue, XEvent, XPhase
 from .arrays import ArrayValue
 from .data import BundleValue
+from .components import _start_monitor
 from ._reactor_context import current_reactor
 from ._cleanup_errors import raise_cleanup_errors
 from ._scoreboard_matching import Association, cycle_deadline
@@ -259,6 +261,7 @@ class Scoreboard(Generic[RequestT, ExpectedT, ActualT]):
         self._failed_transfer: XTransfer[RequestT, ActualT] | None = None
         self._active = False
         self._closed = False
+        self._close_task: asyncio.Task[list[BaseException]] | None = None
         self._changed = asyncio.Event()
         self._submitted = 0
         self._accepted = 0
@@ -365,6 +368,11 @@ class Scoreboard(Generic[RequestT, ExpectedT, ActualT]):
         response_key: Callable[[ActualT], Hashable] | None = None,
         manage_monitor: bool = True,
     ) -> Self:
+        """Register with the current Execution and connect the endpoints.
+
+        The first submission, drain or finish starts the consumers. Execution
+        closes this scoreboard before closing its registered Drivers and Monitors.
+        """
         if self._driver is not None or self._closed:
             raise RuntimeError(f"Scoreboard {self.name!r} is already bound or closed")
         if execution.reactor is None or execution.reactor is not current_reactor():
@@ -381,10 +389,30 @@ class Scoreboard(Generic[RequestT, ExpectedT, ActualT]):
             raise ValueError("request_key and response_key must be provided together")
         if latency_cycles is not None and request_key is not None:
             raise ValueError("latency_cycles and key association are mutually exclusive")
+        manage_monitor = manage_monitor and not execution._manages_monitor(monitor)
+        monitor_methods = ("start", "recv", "aclose") if manage_monitor else ("recv",)
+        for role, endpoint, methods in (
+            ("Driver", driver, ("submit", "recv_accepted")),
+            ("Monitor", monitor, monitor_methods),
+        ):
+            missing = [
+                f"{method}()" for method in methods if not callable(getattr(endpoint, method, None))
+            ]
+            if missing:
+                raise TypeError(f"{self.name}: Scoreboard {role} requires callable {', '.join(missing)}")
+        synchronous_methods = [("Driver", driver, "submit")]
+        if manage_monitor:
+            synchronous_methods.append(("Monitor", monitor, "start"))
+        for role, endpoint, method in synchronous_methods:
+            if inspect.iscoroutinefunction(getattr(endpoint, method)):
+                raise TypeError(
+                    f"{self.name}: Scoreboard {role} {method}() must be synchronous"
+                )
         # Validate the clock using the backend's own identity/domain checks.
         registration = execution.reactor.register(FallingEdge(clock))
         execution.reactor.cancel(registration)
         registration.future.cancel()
+        execution._register_scoreboard(self)
         self._execution = execution
         self._driver = driver
         self._monitor = monitor
@@ -417,6 +445,11 @@ class Scoreboard(Generic[RequestT, ExpectedT, ActualT]):
             raise RuntimeError(f"{self.name} outstanding capacity is full")
         self._ensure_active()
         transfer = driver.submit(request)
+        if not isinstance(transfer, XTransfer) and inspect.isawaitable(transfer):
+            close = getattr(transfer, "close", None)
+            if close is not None:
+                close()
+            raise TypeError("Scoreboard Driver submit() must be synchronous")
         if not isinstance(transfer, XTransfer) or transfer.state is not TransferState.PENDING:
             raise TypeError("driver.submit() must return a pending XTransfer")
         if expected is not MISSING:
@@ -513,31 +546,60 @@ class Scoreboard(Generic[RequestT, ExpectedT, ActualT]):
         return self.status
 
     async def aclose(self) -> None:
-        """Check current balance and release resources without draining DUT work."""
+        """Release resources and report visible failures without draining DUT work.
+
+        This is a lifecycle operation, not a complete validation boundary:
+        notifications still queued inside a custom source may remain unseen.
+        Call :meth:`finish` when transaction conservation must be checked.
+        """
         await self._close()
 
     async def _close(self, primary: BaseException | None = None) -> None:
         if self._closed:
             return
-        self._sealed = True
+        first = self._close_task is None
+        if self._close_task is None:
+            self._sealed = True
+            self._close_task = asyncio.create_task(self._shutdown(primary), name=f"{self.name}-close")
+        task = self._close_task
+        cancelled = None
+        # Defer cancellation until the checker has released its sources.
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as error:
+                if task.cancelled():
+                    raise
+                cancelled = error
+        errors = task.result() if first else []
+        if first:
+            self._close_task = None
+        if cancelled is not None and not isinstance(primary, asyncio.CancelledError):
+            errors = [cancelled, *errors]
+        raise_cleanup_errors(f"{self.name}: body and cleanup failures", errors, primary)
+
+    async def _shutdown(self, primary: BaseException | None) -> list[BaseException]:
         errors: list[BaseException] = []
         # Freeze simulation while already-ready source consumers run. They do
         # no asynchronous work between receiving a value and reconciling it.
-        if self._active:
-            async with self._execution.paused():
-                await asyncio.sleep(0)
-                errors.extend(self._close_errors(primary))
-                self._closed = True
-                await self._stop_tasks()
-        else:
-            errors.extend(self._close_errors(primary))
-            self._closed = True
-            await self._stop_tasks()
+        try:
+            async with self._execution.paused() if self._active else nullcontext():
+                try:
+                    if self._active:
+                        await asyncio.sleep(0)
+                    errors.extend(self._close_errors(primary))
+                finally:
+                    await self._stop_tasks()
+        except BaseException as error:
+            errors.append(error)
         if self._monitor_started:
             self._monitor_started = False
             try:
                 assert self._monitor is not None
-                await self._monitor.aclose()
+                result = self._monitor.aclose()
+                if not inspect.isawaitable(result):
+                    raise TypeError("Scoreboard Monitor aclose() must be awaitable")
+                await result
             except BaseException as error:
                 errors.append(error)
         if self._monitor_consumer_reactor is not None:
@@ -547,7 +609,10 @@ class Scoreboard(Generic[RequestT, ExpectedT, ActualT]):
         self._observations.clear()
         self._pending.clear()
         self._changed.set()
-        raise_cleanup_errors(f"{self.name}: body and cleanup failures", errors, primary)
+        if self._execution is not None:
+            self._execution._unregister_scoreboard(self)
+        self._closed = True
+        return errors
 
     def _close_errors(self, primary: BaseException | None) -> list[BaseException]:
         errors: list[BaseException] = []
@@ -590,7 +655,7 @@ class Scoreboard(Generic[RequestT, ExpectedT, ActualT]):
         return self._driver
 
     def _ensure_active(self) -> None:
-        if self._closed:
+        if self._closed or self._close_task is not None:
             raise RuntimeError(f"Scoreboard {self.name!r} is closed")
         self._raise_failure()
         if (
@@ -610,7 +675,7 @@ class Scoreboard(Generic[RequestT, ExpectedT, ActualT]):
             self._monitor_consumer_reactor = reactor
             if self._manage_monitor:
                 self._monitor_started = True  # Clean up partially failed start().
-                self._monitor.start(self._execution)
+                _start_monitor(self._monitor, self._execution)
             self._active = True
             for label, coroutine in (
                 ("accepted", self._pump_accepted(driver)),
@@ -628,8 +693,28 @@ class Scoreboard(Generic[RequestT, ExpectedT, ActualT]):
     async def _pump_accepted(self, driver: AcceptedDriver[RequestT, ActualT]) -> None:
         try:
             while True:
-                self._accept(await driver.recv_accepted())
-                self._reconcile()
+                result = driver.recv_accepted()
+                if isinstance(result, XTransfer):
+                    raise TypeError(
+                        f"{self.name}: Scoreboard Driver recv_accepted() returned "
+                        "an XTransfer directly; it must return an awaitable that "
+                        "resolves to accepted XTransfer notifications"
+                    )
+                if not inspect.isawaitable(result):
+                    raise TypeError("Scoreboard Driver recv_accepted() must be awaitable")
+                transfer = await result
+                if not isinstance(transfer, XTransfer):
+                    raise TypeError(
+                        f"{self.name}: Scoreboard Driver recv_accepted() must "
+                        f"resolve to an XTransfer, got {type(transfer).__name__}"
+                    )
+                try:
+                    self._accept(transfer)
+                    self._reconcile()
+                finally:
+                    # #18 validation must not retain the last request through
+                    # this long-lived pump frame.
+                    del transfer
         except asyncio.CancelledError:
             raise
         except BaseException as error:
@@ -638,7 +723,21 @@ class Scoreboard(Generic[RequestT, ExpectedT, ActualT]):
     async def _pump_observed(self, monitor: ObservedMonitor[ActualT]) -> None:
         try:
             while True:
-                observation = await monitor.recv()
+                result = monitor.recv()
+                if isinstance(result, XTransfer):
+                    raise TypeError(
+                        f"{self.name}: Scoreboard Monitor recv() returned an "
+                        "XTransfer directly; it must return an awaitable that "
+                        "resolves to Transfer observations"
+                    )
+                if not inspect.isawaitable(result):
+                    raise TypeError("Scoreboard Monitor recv() must be awaitable")
+                observation = await result
+                if not isinstance(observation, Transfer):
+                    raise TypeError(
+                        f"{self.name}: Scoreboard Monitor recv() must resolve to "
+                        f"a Transfer observation, got {type(observation).__name__}"
+                    )
                 self._validate_event(observation.event)
                 self._observed += 1
                 if len(self._observations) >= self.capacity:

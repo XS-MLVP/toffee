@@ -42,15 +42,13 @@ async def main():
             output.value = responses.pop(tick)
 
     backend = MemoryBackend(clock, on_phase=sample)
+    driver = Input(clock, responses)
     try:
-        async with (
-            Execution(backend) as execution,
-            Input(clock, responses) as driver,
-            Scoreboard("double", expected=lambda request, _: request * 2).bind(
+        async with Execution(backend, drivers=[driver], monitors=[monitor]) as execution:
+            scoreboard = Scoreboard("double", expected=lambda request, _: request * 2).bind(
                 execution, driver=driver, monitor=monitor, clock=clock,
                 response_timeout_cycles=4, latency_cycles=1, sampled=True,
-            ) as scoreboard,
-        ):
+            )
             for value in range(8):
                 scoreboard.submit(value)
             status = await scoreboard.finish(timeout_cycles=20, observe_cycles=1)

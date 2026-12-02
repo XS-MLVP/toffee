@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 from collections.abc import Awaitable, Iterable
 from abc import ABC, abstractmethod
 from typing import Any, Generic, TypeVar
@@ -95,3 +96,11 @@ class Monitor(ABC, Generic[T]):
     @abstractmethod
     async def aclose(self) -> None:
         """Detach the monitor and cancel its internal registrations."""
+
+
+def _start_monitor(monitor: Any, execution: Any) -> None:
+    result = monitor.start(execution)
+    if inspect.isawaitable(result):
+        if inspect.iscoroutine(result):
+            result.close()
+        raise TypeError("Monitor start() must be synchronous")

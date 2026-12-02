@@ -71,8 +71,8 @@ Execution 会等待当前阶段已就绪的任务及其级联唤醒处理完，�
 AsyncDriver 时，后台输入由 Driver 管理，提交与资源交接无需插入 sleep(0)：
 
 ```python
-async with Execution(backend), input_driver as driver:
-    inputs = [driver.send(request) for request in requests]
+async with Execution(backend, drivers=[input_driver]):
+    inputs = [input_driver.send(request) for request in requests]
     accepted = [await item for item in inputs]
 ```
 

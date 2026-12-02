@@ -6,6 +6,7 @@ import weakref
 from dataclasses import dataclass
 from functools import wraps
 from contextvars import ContextVar
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -186,6 +187,74 @@ async def test_scoreboard_binding_requires_its_live_execution_and_fresh_instance
     assert backend.watcher_count == 0
 
 
+@pytest.mark.parametrize(("role", "method", "managed"), [
+    ("Driver", "submit", True),
+    ("Driver", "recv_accepted", True),
+    ("Monitor", "start", True),
+    ("Monitor", "recv", True),
+    ("Monitor", "aclose", True),
+    ("Monitor", "recv", False),
+])
+@pytest.mark.asyncio
+async def test_scoreboard_bind_rejects_invalid_endpoints_before_start(role, method, managed):
+    backend = MemoryBackend(object())
+    driver, monitor = FakeDriver(), FakeMonitor()
+    endpoint = driver if role == "Driver" else monitor
+    original = getattr(endpoint, method)
+    setattr(endpoint, method, None)
+    board = Scoreboard("bad-wiring")
+    options = dict(driver=driver, monitor=monitor, clock=backend.clock,
+                   response_timeout_cycles=4, manage_monitor=managed)
+    async with Execution(backend) as execution:
+        with pytest.raises(TypeError, match=rf"bad-wiring: Scoreboard {role} requires callable {method}\(\)"):
+            board.bind(execution, **options)
+        assert board.mode is ScoreboardMode.DIRECT
+        assert monitor.starts == 0 and backend.watcher_count == 0
+        setattr(endpoint, method, original)
+        board.bind(execution, **options)
+        await board.aclose()
+
+
+@pytest.mark.asyncio
+async def test_scoreboard_bind_rejects_async_methods_with_sync_contracts():
+    class AsyncSubmitDriver(FakeDriver):
+        async def submit(self, request):
+            return super().submit(request)
+
+    class AsyncStartMonitor(FakeMonitor):
+        async def start(self, execution):
+            return super().start(execution)
+
+    backend = MemoryBackend(object())
+    async with Execution(backend) as execution:
+        with pytest.raises(TypeError, match=r"Driver submit\(\) must be synchronous"):
+            Scoreboard("async-submit").bind(
+                execution, driver=AsyncSubmitDriver(), monitor=FakeMonitor(),
+                clock=backend.clock, response_timeout_cycles=4,
+            )
+        with pytest.raises(TypeError, match=r"Monitor start\(\) must be synchronous"):
+            Scoreboard("async-start").bind(
+                execution, driver=FakeDriver(), monitor=AsyncStartMonitor(),
+                clock=backend.clock, response_timeout_cycles=4,
+            )
+
+
+@async_test
+async def test_externally_managed_monitor_only_needs_a_receive_endpoint():
+    monitor = FakeMonitor()
+    driver = FakeDriver()
+    board = Scoreboard("external-owner").bind(
+        _execution(), driver=driver, monitor=SimpleNamespace(recv=monitor.recv),
+        clock=_clock(), response_timeout_cycles=4, manage_monitor=False,
+    )
+    async with board:
+        transfer = board.submit(3, expected=3)
+        driver.accept(transfer, 2)
+        monitor.observe(2, 3)
+        assert await transfer == 3
+    assert monitor.starts == monitor.closes == 0
+
+
 @async_test
 async def test_outstanding_capacity_recovers_after_explicit_cancellation():
     driver, monitor = FakeDriver(), FakeMonitor()
@@ -312,18 +381,106 @@ async def test_late_response_event_is_rejected_before_clock_checkpoint():
 
 
 @pytest.mark.asyncio
-async def test_bound_scoreboard_rejects_use_after_execution_exit_and_close():
+async def test_bound_scoreboard_closes_when_execution_exits():
     backend = MemoryBackend(object())
     async with Execution(backend) as execution:
         board = Scoreboard("lifetime").bind(
             execution, driver=FakeDriver(), monitor=FakeMonitor(), clock=backend.clock, response_timeout_cycles=2,
         )
-    async with Execution(MemoryBackend(object())):
-        with pytest.raises(RuntimeError, match="bound active Execution"):
-            await board.drain(timeout_cycles=1)
-    await board.aclose()
+        async with Execution(MemoryBackend(object())):
+            with pytest.raises(RuntimeError, match="bound active Execution"):
+                await board.drain(timeout_cycles=1)
     with pytest.raises(RuntimeError, match="closed"):
         await board.drain(timeout_cycles=1)
+    await board.aclose()
+
+
+@pytest.mark.asyncio
+async def test_execution_checks_board_before_closing_registered_sources():
+    trace = []
+
+    class OwnedDriver(FakeDriver):
+        async def __aenter__(self):
+            trace.append("driver started")
+            return self
+
+        async def __aexit__(self, exc_type, exc, traceback):
+            trace.append("driver closed")
+
+    class OwnedMonitor(FakeMonitor):
+        def start(self, execution):
+            trace.append("monitor started")
+            return super().start(execution)
+
+        async def recv(self):
+            try:
+                return await super().recv()
+            finally:
+                trace.append("consumer stopped")
+
+        async def aclose(self):
+            trace.append("monitor closed")
+            await super().aclose()
+
+    backend = MemoryBackend(object())
+    driver, monitor = OwnedDriver(), OwnedMonitor()
+    with pytest.raises(ScoreboardIncompleteError, match="1 incomplete transfer"):
+        async with Execution(backend, drivers=[driver], monitors=[monitor]) as execution:
+            board = Scoreboard("owned").bind(
+                execution, driver=driver, monitor=monitor,
+                clock=backend.clock, response_timeout_cycles=2,
+            )
+            transfer = board.submit(1, expected=2)
+            await asyncio.sleep(0)
+    assert transfer.state is TransferState.CANCELLED
+    assert trace == ["monitor started", "driver started", "consumer stopped", "driver closed", "monitor closed"]
+    assert backend.watcher_count == 0 and backend._owner is None
+
+
+@pytest.mark.asyncio
+async def test_execution_waits_for_board_cleanup_after_repeated_cancellation():
+    ready, cancelling, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    class SlowReceiver(FakeDriver):
+        async def recv_accepted(self):
+            try:
+                return await super().recv_accepted()
+            except asyncio.CancelledError:
+                cancelling.set()
+                await release.wait()
+                raise
+
+    backend = MemoryBackend(object())
+    monitor = FakeMonitor()
+    execution = Execution(backend)
+
+    async def run():
+        async with execution:
+            board = Scoreboard("cancel").bind(
+                execution, driver=SlowReceiver(), monitor=monitor,
+                clock=backend.clock, response_timeout_cycles=2,
+            )
+            board.submit(1, expected=2)
+            await asyncio.sleep(0)
+            ready.set()
+            await asyncio.Event().wait()
+
+    task = asyncio.create_task(run())
+    async with asyncio.timeout(2):
+        try:
+            await ready.wait()
+            task.cancel()
+            await cancelling.wait()
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done() and monitor.closes == 0
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert monitor.closes == 1
+    assert not execution.reactor._monitor_consumers
+    assert backend.watcher_count == 0 and backend._owner is None
 
 
 def test_structural_comparison_detects_different_dataclass_types():

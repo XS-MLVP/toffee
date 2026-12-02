@@ -15,7 +15,7 @@ monitor 的观察值，关联后复用同一比较入口。框架不定义握手
 | 等一笔响应 | `await transfer`（由 submit 返回） | 返回响应或抛出失败；提交一笔就等一笔会使场景串行 |
 | 等当前批次，随后还要提交 | `await scoreboard.drain(timeout_cycles=...)` | 等调用前提交的事务，不代表严格结束 |
 | 结束提交并检查 | `await scoreboard.finish(timeout_cycles=..., observe_cycles=...)` | 排空、有限观察、检查残余输入输出 |
-| 退出或异常清理 | context manager / `aclose()` | 检查当前状态并释放资源，不等待 DUT 排空 |
+| 退出或提前清理 | 退出 `Execution` / `await scoreboard.aclose()` | 检查当前状态并释放资源，不等待 DUT 排空 |
 
 `Transfer` 是 Monitor 交付的观察记录；`XTransfer` 是跟踪接受与完成的句柄。
 `SyncDriver.send()` 是 async 函数，其 Sync 表示调用方等待输入完成。
@@ -44,38 +44,36 @@ scoreboard.check(expected=wanted, actual=prediction)
 ## 异步检查与资源所有权
 
 ```python
-async with (
-    Execution(backend) as execution,
-    prediction_driver as driver,
-    Scoreboard(
+async with Execution(backend, drivers=[prediction_driver]) as execution:
+    scoreboard = Scoreboard(
         "prediction", expected=lambda request, _: model.predict(request),
     ).bind(
-        execution, driver=driver, monitor=prediction_monitor,
+        execution, driver=prediction_driver, monitor=prediction_monitor,
         clock=clock, response_timeout_cycles=20,
-    ) as scoreboard,
-):
+    )
     for request in requests:
         scoreboard.submit(request)
     status = await scoreboard.finish(timeout_cycles=200, observe_cycles=2)
 ```
 
-多项 async with 按顺序进入、逆序退出，与逐层嵌套等价。重复的环境创建可以放入项目
-自己的 pytest fixture 或 asynccontextmanager，测试仍显式选择 finish 的预算。
-backend 由创建者关闭，见 [Execution 与 Backend](execution-and-backend.md)。
+`Execution` 先启动已登记的 Driver；`bind()` 将 Scoreboard 纳入同一次运行。退出时先检查并
+关闭 Scoreboard，再关闭 Driver。项目可用 fixture 创建环境，测试显式指定 `finish()` 的预算。
+Backend 由创建者关闭，见 [Execution 与 Backend](execution-and-backend.md)。
 
 `clock` 和 `response_timeout_cycles` 必须显式传入。绑定要求当前活动的 Execution，
-一个 Scoreboard 只绑定一次。Driver 只需提供 `submit()` 和 `recv_accepted()`；Monitor
-提供 `start(execution)`、`recv()`、`aclose()`。Scoreboard 独占 Monitor 的消费和启停；
-Driver 的生命周期由外层 context manager 管理。
+一个 Scoreboard 只绑定一次。Driver 的 `submit()` 和 Monitor 的 `start(execution)` 是同步
+入口，`recv_accepted()`、`recv()` 和 `aclose()` 提供异步等待。Scoreboard 独占响应 Monitor
+的消费，已通过 `Execution(monitors=[...])` 或 Agent 注册的 Monitor 由其现有所有者启停。
 
 [Agent](agents-and-reference-models.md) 已在内部完成响应接线，普通用例只需 connect(ref)。
-需要独立组合检查器和外部 Monitor 生命周期时，可传入 `manage_monitor=False`：
-Scoreboard 独占消费，但不启动/关闭 Monitor，外层必须先启动它并在 Scoreboard 退出后关闭。
-同一个 Monitor 不能同时由两个 Scoreboard 消费。默认 `manage_monitor=True` 保持原行为。
+默认由 Scoreboard 启动并关闭未登记的 Monitor。若调用方管理 Monitor，可传入
+`manage_monitor=False`，保证 Monitor 从首次使用 Scoreboard 到该 Scoreboard 关闭始终可用。
+同一个 Monitor 只能有一个 Scoreboard 消费。
 
-Monitor 在进入 Scoreboard context 或第一次提交时启动，跨提交批次保持运行，直到
-`aclose()`。匹配完最后一笔事务不会停止监视，也不会调用 driver 的协议 idle/复位操作。
-不使用 context manager 时，必须在 `finally` 中 `await scoreboard.aclose()`。
+消费者在第一次提交、`drain()` 或 `finish()` 时启动，并跨批次运行到 Scoreboard 关闭。
+退出 `Execution` 时会自动关闭；如要提前结束，调用 `await scoreboard.aclose()`。
+自动关闭和 `aclose()` 都属于资源释放；需要完整事务校验时，应在退出前显式调用
+`finish()`。
 
 接受和观察事件都必须来自指定单 XClock 的 rising-stable phase。Monitor 应及时交付该
 phase 的快照，不能在交付前等待任意 HTTP、wall delay 或未来仿真事件。周期预算以事件
@@ -139,9 +137,11 @@ source 必须同步，异步函数或 awaitable 返回值会明确报错。显�
   已接受请求另受 response timeout 约束；drain 的预算也覆盖尚未被接受的输入。
 - `await finish(timeout_cycles=N, observe_cycles=M)` 封闭提交、排空、继续观察 M 个周期，
   然后检查事务守恒。M 默认 0；总预算包含排空和观察窗口。finish 后不能再提交。
-- `await aclose()` 不等待 DUT 排空；它处理已经就绪的通知、检查当前状态并关闭任务和
-  Monitor。未完成请求报 `ScoreboardIncompleteError`，未匹配输出报
-  `ScoreboardAssociationError`。它不是 finish 的无限等待版本。
+- `await aclose()` 是资源释放入口：关闭任务和 Monitor，并报告当前已经可见的失败；
+  它不等待 DUT 排空，也不承诺消费 source 内部已排队但尚未交付的通知。完整校验必须调用
+  `finish()`。未完成请求报 `ScoreboardIncompleteError`，未匹配输出报
+  `ScoreboardAssociationError`。`aclose()` 不是 finish 的无限等待版本，也不能替代
+  finish 的事务守恒检查。
 
 ## 定位超时与后台失败
 

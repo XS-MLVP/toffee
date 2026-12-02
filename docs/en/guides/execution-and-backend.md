@@ -67,8 +67,8 @@ Execution drains ready simulation work and its cascading wakeups before advancin
 AsyncDriver manages background driving without `sleep(0)` handoffs:
 
 ```python
-async with Execution(backend), input_driver as driver:
-    inputs = [driver.send(request) for request in requests]
+async with Execution(backend, drivers=[input_driver]):
+    inputs = [input_driver.send(request) for request in requests]
     accepted = [await item for item in inputs]
 ```
 

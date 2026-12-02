@@ -15,7 +15,7 @@ associates records, and reuses the same comparison. Handshake, reset, and flush 
 | Wait for one response | `await transfer` from submit | Checked response or failure |
 | Finish a batch, allow another | `drain(timeout_cycles=...)` | Work submitted before the call |
 | Finish submissions and check | `finish(timeout_cycles=..., observe_cycles=...)` | Drain, finite observation, residual checks |
-| Exit or clean up | context / `aclose()` | Check current state and release resources; no DUT drain |
+| Exit or close early | Exit Execution / `await scoreboard.aclose()` | Check current state and release resources; no DUT drain |
 
 Transfer is an observation; XTransfer tracks acceptance/completion.
 SyncDriver.send runs in its caller; AsyncDriver.send and submit immediately submit input.
@@ -40,31 +40,32 @@ Supply `compare(expected, actual)` or override compare for custom rules; custom 
 ## Bind a response path
 
 ```python
-async with (
-    Execution(backend) as execution,
-    prediction_driver as driver,
-    Scoreboard(
+async with Execution(backend, drivers=[prediction_driver]) as execution:
+    scoreboard = Scoreboard(
         "prediction", expected=lambda request, _: model.predict(request),
     ).bind(
-        execution, driver=driver, monitor=prediction_monitor,
+        execution, driver=prediction_driver, monitor=prediction_monitor,
         clock=clock, response_timeout_cycles=20,
-    ) as scoreboard,
-):
+    )
     for request in requests:
         scoreboard.submit(request)
     status = await scoreboard.finish(timeout_cycles=200, observe_cycles=2)
 ```
 
-Run inside an active [Execution](execution-and-backend.md). Pass clock and response_timeout_cycles explicitly.
-A Scoreboard binds once. The Driver supplies submit/recv_accepted and the Monitor supplies start/recv/aclose.
-Scoreboard exclusively consumes and normally manages the Monitor; the outer scope manages Driver lifetime.
-An [Agent](agents-and-reference-models.md) performs this wiring internally.
-With `manage_monitor=False`, the outer scope starts the Monitor first and closes it after Scoreboard;
-consumption remains exclusive, and two Scoreboards cannot share the stream.
+The active [Execution](execution-and-backend.md) starts the registered Driver. `bind()` registers
+the Scoreboard with that run; on exit, Execution closes it before the Driver. Pass `clock` and
+`response_timeout_cycles` explicitly. The Driver's `submit()` and the Monitor's `start(execution)`
+are synchronous; `recv_accepted()`, `recv()`, and `aclose()` await their respective operations.
 
-Monitoring starts on context entry or first submission and stays active across batches until aclose.
-Matching the final transaction neither stops monitoring nor invokes Driver idle/reset operations.
-Without a context, close in finally.
+Each Scoreboard consumes its Monitor exclusively. A Monitor registered with `Execution(monitors=[...])`
+or through an [Agent](agents-and-reference-models.md) keeps its existing owner. Scoreboard normally starts
+and closes an unregistered Monitor. With `manage_monitor=False`, the caller keeps that Monitor available
+from the Scoreboard's first use through its shutdown.
+
+Consumers start on the first submission, `drain()`, or `finish()` and stay active across batches.
+Execution closes the Scoreboard on exit; call `await scoreboard.aclose()` to close it early.
+Closing on exit and `aclose()` are resource release, not validation; call `finish()` before exit
+when complete transaction checking is required.
 Acceptance and observation events must be rising-stable events of the specified single XClock.
 Deliver captured records promptly, without waiting for unrelated HTTP, wall delay, or future simulation events.
 Budgets use half-tick timestamps. At the falling barrier following the deadline's rising phase, the checker
@@ -113,7 +114,9 @@ It does not run models, compare, or await events, and can handle Python observat
 `drain` captures a submission watermark; later submissions do not extend that wait.
 `finish` closes admission, drains, observes M cycles (default 0), and checks conservation.
 Its total budget includes observation; no later submissions are allowed.
-`aclose` processes ready notifications, checks state, and releases resources without waiting for the DUT.
+`aclose` releases resources and reports failures that are already visible; it does not wait for the DUT,
+and it does not guarantee that notifications queued inside a source but not yet delivered are consumed.
+Use `finish()` for complete validation (seal, drain, observation window, conservation check).
 Unfinished requests raise ScoreboardIncompleteError; unmatched output raises ScoreboardAssociationError.
 
 ## Diagnose timeout and background failure

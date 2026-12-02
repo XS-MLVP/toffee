@@ -180,14 +180,12 @@ async def run_responses(
     elif association != "fifo":
         raise ValueError(f"unknown association: {association}")
 
-    async with (
-        Execution(toy.backend) as execution,
-        Input(toy, capacity=capacity) as driver,
-        Scoreboard("pipeline", expected=lambda request, _: Response(request, request * 10)).bind(
+    driver = Input(toy, capacity=capacity)
+    async with Execution(toy.backend, drivers=[driver]) as execution:
+        board = Scoreboard("pipeline", expected=lambda request, _: Response(request, request * 10)).bind(
             execution, driver=driver, monitor=toy.monitor, clock=toy.clock,
             response_timeout_cycles=response_timeout_cycles, **options,
-        ) as board,
-    ):
+        )
         transfers = [board.submit(request) for request in requests]
         status = await board.finish(timeout_cycles=30, observe_cycles=1)
         assert status.completed == status.checked == len(requests)

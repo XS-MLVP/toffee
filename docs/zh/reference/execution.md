@@ -12,6 +12,8 @@
 | --- | --- | --- |
 | `backend` | 必填 | 提供稳定采样，且支持 half-step 或组合求值的 `SimulationBackend` |
 | `agents` | `()` | Agent 实例的 iterable；实例不能重复，各 Agent 不能共享组件 |
+| `drivers` | `()` | 由 Execution 进入和退出的独立 Driver，须支持异步 context 协议 |
+| `monitors` | `()` | 由 Execution 启动和关闭的独立 Monitor |
 | `coverage` | `()` | `CoverGroup` 实例的 iterable；实例不能重复，由 Execution 启停采样 |
 | `default_sample` | `None` | 条件的默认采样阶段：`RisingEdge`、`FallingEdge`、`DriveStable` 或 `CombStable` |
 | `max_batch_ticks` | `4096` | 单次 Backend 调用最多推进的 half ticks，须大于 0 |
@@ -27,17 +29,18 @@
 
 | 入口 | 契约 |
 | --- | --- |
-| `async with Execution(...) as execution` | 取得 Backend 控制权，启动注册的覆盖组与 Agent；退出时清理本次资源并释放控制权 |
+| `async with Execution(...) as execution` | 取得 Backend 控制权，启动已登记的覆盖组、Driver、Monitor 与 Agent；退出时清理本次资源并释放控制权 |
 | `execution.paused()` | 异步 context manager；暂停仿真推进，宿主 asyncio 继续运行；嵌套暂停全部退出后恢复 |
 | `execution.external_task(coro, *, name=None)` | 在当前活跃 Execution 中创建域外原生 Task；保留用户 ContextVar，清除隐式 Reactor 绑定；返回 Task |
 | `execution.subscribe(spec)` | 在活跃 Execution 中注册绑定后的订阅规格，返回 `Subscription` |
 
-正常退出、测试体异常和启动失败都会执行资源清理。Agent 反向关闭，覆盖组同步并停止，
-本次等待、订阅与编译状态被清理。`Execution` 不关闭 Backend，不复位 DUT，也不结束
-调用方独立创建的后台任务。创建者分别负责 `backend.close()`、DUT 释放和外部 Task 清理。
+每个组件只登记一次：独立 Driver、Monitor 与 Agent 内的组件须为不同实例。
+正常退出、测试体异常和启动失败都会执行资源清理。先关闭通过 `Scoreboard.bind(execution, ...)`
+绑定的检查器，再反向关闭组件；随后停止仿真推进，同步覆盖组并释放控制权。
+创建者负责 `backend.close()`、DUT 释放和外部 Task 清理。
 
 同一 Backend 同时只能属于一个活跃 Execution。复用 Backend 不会复位时钟或 DUT；
-已关闭的 Agent 与内置 Monitor 应新建实例。
+已关闭的 Agent、AsyncDriver、内置 Monitor 与 Scoreboard 应新建实例。
 
 ## XClock 控制权
 

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Iterable
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from contextvars import Context, Token, copy_context
 from typing import TYPE_CHECKING, Any, AsyncIterator, Coroutine, TypeVar
 
@@ -10,6 +10,7 @@ from ._reactor_context import bind_reactor, current_reactor, reset_reactor
 from ._asyncio_observer import CallbackDomain, SimulationNotSettledError, current_domain
 from ._cleanup_errors import raise_cleanup_errors
 from .backend import RunLimit, SimulationBackend
+from .components import Monitor, _start_monitor
 from .events import XPhase
 from .reactor import Reactor
 from .reactor import Subscription
@@ -20,6 +21,7 @@ T = TypeVar("T")
 
 if TYPE_CHECKING:
     from .agent import Agent
+    from .scoreboard import Scoreboard
 
 
 class Execution:
@@ -28,6 +30,8 @@ class Execution:
         backend: SimulationBackend,
         *,
         agents: Iterable[Agent[Any]] = (),
+        drivers: Iterable[AbstractAsyncContextManager[Any]] = (),
+        monitors: Iterable[Monitor[Any]] = (),
         coverage: Iterable[Any] = (),
         default_sample: PhaseTrigger | None = None,
         max_batch_ticks: int = 4096,
@@ -67,11 +71,24 @@ class Execution:
         self._agents = tuple(agents)
         if any(not isinstance(agent, Agent) for agent in self._agents):
             raise TypeError("Execution agents must be Agent instances")
-        owned = [component for agent in self._agents for component in agent._components()]
+        self._drivers = tuple(drivers)
+        self._monitors = tuple(monitors)
+        if any(not all(callable(getattr(driver, method, None)) for method in ("__aenter__", "__aexit__"))
+               for driver in self._drivers):
+            raise TypeError("Execution drivers must support async context management")
+        if any(not all(callable(getattr(monitor, method, None)) for method in ("start", "aclose"))
+               for monitor in self._monitors):
+            raise TypeError("Execution monitors must provide start() and aclose()")
+        owned = [*self._drivers, *self._monitors]
+        owned.extend(component for agent in self._agents for component in agent._components())
+        self._managed_components = {id(component) for component in owned}
         if (len({id(agent) for agent in self._agents}) != len(self._agents)
-                or len({id(component) for component in owned}) != len(owned)):
-            raise ValueError("Execution agents must own distinct components")
+                or len(self._managed_components) != len(owned)):
+            raise ValueError("Execution must own distinct agents, drivers and monitors")
         self._started_agents: list[Agent[Any]] = []
+        self._started_drivers: list[AbstractAsyncContextManager[Any]] = []
+        self._started_monitors: list[Monitor[Any]] = []
+        self._scoreboards: dict[int, Scoreboard[Any, Any, Any]] | None = {}
         from .coverage import CoverGroup
         self._coverage = tuple(coverage)
         if any(not isinstance(group, CoverGroup) for group in self._coverage):
@@ -120,6 +137,12 @@ class Execution:
             except BaseException:
                 pump.close()
                 raise
+            for monitor in self._monitors:
+                self._started_monitors.append(monitor)
+                _start_monitor(monitor, self)
+            for driver in self._drivers:
+                await driver.__aenter__()
+                self._started_drivers.append(driver)
             for agent in self._agents:
                 # _start rolls back its own partial initialization on failure.
                 await agent._start(self)
@@ -135,11 +158,30 @@ class Execution:
     async def _close(self, primary: BaseException | None = None) -> None:
         errors: list[BaseException] = []
 
-
         # Components need the live reactor while checking and releasing work.
+        scoreboards, self._scoreboards = self._scoreboards, None
+        if scoreboards is not None:
+            for board in reversed(scoreboards.values()):
+                try:
+                    await board._close(primary)
+                except BaseException as error:
+                    errors.append(error)
         while self._started_agents:
             try:
                 await self._started_agents.pop()._close(primary)
+            except BaseException as error:
+                errors.append(error)
+        while self._started_drivers:
+            try:
+                await self._started_drivers.pop().__aexit__(
+                    type(primary) if primary is not None else None,
+                    primary, primary.__traceback__ if primary is not None else None,
+                )
+            except BaseException as error:
+                errors.append(error)
+        while self._started_monitors:
+            try:
+                await self._started_monitors.pop().aclose()
             except BaseException as error:
                 errors.append(error)
         self._closing = True
@@ -172,6 +214,18 @@ class Execution:
             except BaseException as error:
                 errors.append(error)
         raise_cleanup_errors("Execution: body and cleanup failures", errors, primary)
+
+    def _register_scoreboard(self, board: Scoreboard[Any, Any, Any]) -> None:
+        if self._scoreboards is None:
+            raise RuntimeError("cannot bind a Scoreboard while its Execution is closing")
+        self._scoreboards[id(board)] = board
+
+    def _unregister_scoreboard(self, board: Scoreboard[Any, Any, Any]) -> None:
+        if self._scoreboards is not None:
+            self._scoreboards.pop(id(board), None)
+
+    def _manages_monitor(self, monitor: object) -> bool:
+        return id(monitor) in self._managed_components
 
     def _release_context(self) -> None:
         try:

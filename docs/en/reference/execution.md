@@ -12,6 +12,8 @@ Import with `from toffee import Execution`. For setup, see
 | --- | --- | --- |
 | `backend` | Required | SimulationBackend with stable sampling and either half-step or combinational evaluation |
 | `agents` | `()` | Iterable of distinct Agent instances; Agents cannot share components |
+| `drivers` | `()` | Standalone Drivers entered and exited by Execution through the async context protocol |
+| `monitors` | `()` | Standalone Monitors started and closed by Execution |
 | `coverage` | `()` | Iterable of distinct CoverGroups whose sampling Execution starts/stops |
 | `default_sample` | `None` | Default sampling phase: RisingEdge, FallingEdge, DriveStable, or CombStable |
 | `max_batch_ticks` | `4096` | Maximum half ticks per Backend call; positive |
@@ -27,18 +29,19 @@ phase must pass `sample` explicitly; see [triggers](../guides/triggers.md).
 
 | Entry point | Contract |
 | --- | --- |
-| `async with Execution(...) as execution` | Acquire Backend control and start registered coverage/Agents; clean current resources and release control on exit |
+| `async with Execution(...) as execution` | Acquire Backend control and start registered coverage, Drivers, Monitors, and Agents; clean current resources and release control on exit |
 | `execution.paused()` | Async context manager freezing simulation while host asyncio runs; resume after all nested pauses exit |
 | `execution.external_task(coro, *, name=None)` | Create an out-of-domain native Task in the active Execution; retain user ContextVars and clear the implicit Reactor binding |
 | `execution.subscribe(spec)` | Register a bound specification in the active Execution and return a Subscription |
 
-Normal exit, test exceptions, and startup failure all clean resources. Agents close in reverse
-order, covergroups synchronize and stop, and current waits, subscriptions, and compiled state
-are released. Execution does not close the Backend, reset the DUT, or terminate independently
-created background tasks. Creators own `backend.close()`, DUT release, and external-task cleanup.
+Register each component once: standalone Drivers and Monitors must be distinct from each other and
+from Agent-owned components. Normal exit, test exceptions, and startup failure all clean resources.
+Scoreboards registered by `Scoreboard.bind(execution, ...)` close before the components they consume.
+Execution then stops advancement, synchronizes covergroups, and releases control. Creators own
+`backend.close()`, DUT release, and external-task cleanup.
 
 A Backend can belong to only one active Execution. Reusing it does not reset clock or DUT state.
-Create fresh instances of closed Agents and built-in Monitors.
+Create fresh instances of closed Agents, AsyncDrivers, built-in Monitors, and Scoreboards.
 
 ## XClock ownership
 

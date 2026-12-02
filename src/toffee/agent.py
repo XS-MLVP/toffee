@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Generic, Self, TypeVar
 
 from ._reactor_context import current_reactor
 from ._cleanup_errors import raise_cleanup_errors
-from .components import Monitor
+from .components import Monitor, _start_monitor
 from .events import XEvent
 from .scoreboard import Scoreboard, ScoreboardStatus
 from .sync_drivers import SyncDriver
@@ -250,7 +250,7 @@ class Agent(Generic[DriverT]):
         try:
             for monitor in self._monitors.values():
                 self._started_monitors.append(monitor)
-                monitor.start(execution)
+                _start_monitor(monitor, execution)
             if self._driver is not None:
                 await self._driver.__aenter__()
                 self._driver_entered = True
@@ -261,7 +261,7 @@ class Agent(Generic[DriverT]):
                     monitor=self._monitors[self._response_monitor],
                     manage_monitor=False, **self._response_options,
                 )
-                await self._board.__aenter__()
+                self._board._ensure_active()
             self._active = True
         except BaseException as error:
             await self._close(error)
@@ -275,8 +275,9 @@ class Agent(Generic[DriverT]):
         errors: list[BaseException] = []
 
 
-        # Check first while inputs and observations still exist; then release.
-        if self._board is not None:
+        # Execution closes registered checkers first. A failed Agent startup
+        # rolls back here before Execution reaches its normal shutdown path.
+        if self._board is not None and not self._board._closed:
             try:
                 await self._board._close(primary)
             except BaseException as error:

@@ -15,7 +15,7 @@ import tempfile
 import weakref
 from typing import Any
 
-from ._runner_artifacts import fingerprint, sync_directory
+from ._artifact_io import fingerprint, sync_directory
 
 _POINT = re.compile(rb"C '(.*)' ([0-9]+)\n?\Z")
 

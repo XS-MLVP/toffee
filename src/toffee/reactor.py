@@ -6,6 +6,7 @@ from collections.abc import Hashable
 from dataclasses import dataclass, replace
 from typing import Any, Awaitable, Callable
 
+from ._cleanup_errors import raise_cleanup_errors
 from .backend import BackendHandle, BackendHit, RunResult, SimulationBackend
 from .events import (
     ConditionEvent,
@@ -72,6 +73,7 @@ class Reactor:
         self._next_registration_id = 1
         self._registrations: dict[tuple[int, int], Registration] = {}
         self._subscriptions: dict[tuple[int, int], Subscription] = {}
+        self._subscription_tasks: set[asyncio.Task[None]] = set()
         self._next_subscription_id = 1
         self._background_error: BaseException | None = None
         self._drive_owners: dict[Hashable, tuple[object, Any]] = {}
@@ -126,6 +128,8 @@ class Reactor:
             self._run_subscription(subscription),
             name=f"toffee-subscription-{subscription.subscription_id}",
         )
+        self._subscription_tasks.add(subscription.task)
+        subscription.task.add_done_callback(self._subscription_tasks.discard)
         subscription.task.add_done_callback(
             lambda task, sub=subscription: self._subscription_done(sub, task)
         )
@@ -288,14 +292,28 @@ class Reactor:
                 del self._drive_owners[identity]
 
     async def aclose(self) -> None:
-        tasks = tuple(
-            subscription.task
-            for subscription in self._subscriptions.values()
-            if subscription.task is not None
-        )
+        errors: list[BaseException] = []
         self.close()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        # close() only cancels tasks that are still registered; stopped
+        # subscriptions are popped before their finally blocks finish. Gather
+        # every live task so handler cleanup completes before backend release.
+        while self._subscription_tasks:
+            tasks = tuple(self._subscription_tasks)
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            self._subscription_tasks.difference_update(tasks)
+            # Normal cancellation from close() is expected; a handler that
+            # fails while unwinding must still fail the Execution.
+            for result in results:
+                if isinstance(result, BaseException) and not isinstance(
+                    result, asyncio.CancelledError
+                ):
+                    errors.append(result)
+        # A handler may have failed after the body's final await but before
+        # the pump observed the background error. Never leave it behind.
+        background, self._background_error = self._background_error, None
+        if background is not None:
+            errors.insert(0, background)
+        raise_cleanup_errors("Reactor: subscription failures", errors)
 
     @property
     def has_execution_work(self) -> bool:

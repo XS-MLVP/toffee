@@ -42,7 +42,9 @@ and explicit plugin loading with direct pytest.
 ## Collect functional coverage
 
 Create covergroups following the [coverage guide](coverage.md), and sample observed events.
-Tests do not need to create a collector: the Runner captures and merges data automatically.
+The Runner records the latest complete state of each automatically captured group and merges
+each group's report once. A shared group retains its counters until explicitly reset or until a new
+Execution starts it with the default `accumulate=False`.
 To save the final functional coverage database, add:
 
 ```bash
@@ -54,7 +56,7 @@ remove manual exports used solely for cross-case aggregation to avoid redundant 
 
 ### Exclude model self-tests from DUT coverage
 
-Coverage-model unit tests may fill bins artificially to test classification. Mark them explicitly:
+Pause automatic functional sampling for a test and its fixtures with:
 
 ```python
 import pytest
@@ -62,16 +64,16 @@ import pytest
 
 @pytest.mark.toffee_functional_coverage(False)
 def test_coverage_definition():
-    # 在这里测试分桶或合并规则，不计入正式功能覆盖率。
-    ...
+    helper = definition.instantiate("helper", capture=False)
+    helper.sample({"state": 0})
+    # 对这个局部覆盖组做断言。
 ```
 
-The marker covers fixture setup, the test body, and teardown, without disabling native DUT coverage.
-Do not put artificial samples and real DUT samples into one session-scoped shared group.
+The marker covers fixture setup, the test body, and teardown, including shared groups. Pausing
+keeps completed counts and clears pending temporal matches; native RTL coverage stays enabled.
 
-For a helper group used only by local assertions, call
-`definition.instantiate("helper", capture=False)`. It still supports sampling, checking, and manual
-export, but does not enter automatic aggregation.
+Use `capture=False` for a helper group that should keep sampling for local assertions and manual
+export independently of the Runner's collection settings.
 
 ### Add a project check after merging
 

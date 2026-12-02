@@ -5,6 +5,7 @@ fallbacks use the same backend phase boundary and never create clock demand.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import fields as dataclass_fields, is_dataclass
 from copy import deepcopy
 from enum import Enum
@@ -140,6 +141,7 @@ class _Collector:
         self.summary = ({key: _empty_pattern_diagnostics() for key in self.pattern_keys}
                         if self.config["diagnostics"] == "summary" else None)
         self.base_diagnostics = None
+        self.count_diagnostic_run = True
         self.native_pattern_ids = {}
         self.item_names = [p.name for p in group.definition.points] + [c.name for c in group.definition.crosses]
         self.bin_names = []
@@ -164,7 +166,7 @@ class _Collector:
         if get_ident() != self.thread:
             raise RuntimeError("live coverage synchronization requires the Execution thread")
 
-    def start(self):
+    def start(self, *, resume=False):
         g = self.group
         required = {point.source or point.name for point in g.definition.points if not point.is_pattern}
         for item in (g.definition, *g.definition.points, *g.definition.crosses):
@@ -173,10 +175,15 @@ class _Collector:
         missing = required - self.config["fields"].keys()
         if missing:
             raise ValueError(f"unbound coverage fields: {sorted(missing)}")
-        if self.config["accumulate"] and g._sampling_contract not in (None, self.contract):
-            raise ValueError("cannot accumulate coverage with a different sampling contract")
-        if self.config["accumulate"] and g._sampling_contract is None and g.samples:
-            raise ValueError("cannot accumulate manual samples into clock-bound coverage")
+        if resume or self.config["accumulate"]:
+            existing = g._sampling_contract
+            if existing is None or (
+                isinstance(existing, Mapping) and existing.get("kind") == "transaction"
+            ):
+                if g.samples:
+                    raise ValueError("cannot accumulate manual samples into clock-bound coverage")
+            elif existing != self.contract:
+                raise ValueError("cannot accumulate coverage with a different sampling contract")
         try:
             if self.config["strategy"] != "python":
                 try:
@@ -187,13 +194,14 @@ class _Collector:
                     self.reason = str(error)
             if not self.native and isinstance(self.backend, XCommClockBackend):
                 self.handle = self.backend.arm(self.phase_trigger)
-            if not self.config["accumulate"]:
+            if not (resume or self.config["accumulate"]):
                 g.reset()
             g._history.clear()
             g._sampling_contract = self.contract
             g._sampling_backend = "native" if self.native else "python"
             g._sampling_fallback = self.reason
             self.base_diagnostics = deepcopy(g._diagnostics)
+            self.count_diagnostic_run = not resume or self.base_diagnostics is None
             self.publish_diagnostics()
             self.backend._coverage_collectors.append(self)
         except BaseException:
@@ -488,8 +496,9 @@ class _Collector:
                 identity = ({"kind": "trigger"} if point is None else
                             {"kind": "pattern" if (point, name) in self.bin_patterns else "transition", "point": point, "bin": name})
                 patterns.append({**identity, **stats})
-        current = dict(collected_runs=int(self.summary is not None),
-                       uncollected_runs=int(self.summary is None), patterns=patterns)
+        current = dict(collected_runs=int(self.count_diagnostic_run and self.summary is not None),
+                       uncollected_runs=int(self.count_diagnostic_run and self.summary is None),
+                       patterns=patterns)
         self.group._diagnostics = _merge_diagnostics(self.base_diagnostics, current)
 
     def sync(self):
@@ -603,6 +612,7 @@ class _Collector:
             self._clear_python_history("cleared")
         if counters:
             self.base_diagnostics = None
+            self.count_diagnostic_run = True
             if self.summary is not None:
                 self.summary = {key: _empty_pattern_diagnostics() for key in self.pattern_keys}
         self.group._history.clear()

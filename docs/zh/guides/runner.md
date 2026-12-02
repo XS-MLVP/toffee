@@ -40,7 +40,8 @@ toffee run tests/ --workers 1 --output output/serial-001
 ## 功能覆盖率怎样收集
 
 按[功能覆盖率指南](coverage.md)创建 covergroup，在观察到事件时采样。
-测试里无需创建收集器，Runner 会自动捕获并合并数据。
+Runner 自动保存每个覆盖组最新的完整报告，在汇总时每个组只合并一次。共享组保留已有
+计数，直至显式 `reset()`，或由采用默认 `accumulate=False` 的新 Execution 启动。
 需要保存最终功能覆盖率数据库时，添加：
 
 ```bash
@@ -52,7 +53,7 @@ toffee run tests/ --workers 8 --output output/export-001 --export-coverage-json
 
 ### 不把模型自测算成 DUT 覆盖率
 
-覆盖模型本身的单元测试可能会人为填满 bin。给这种测试加上标记：
+用以下标记暂停测试及其 fixture 中的自动功能覆盖采样：
 
 ```python
 import pytest
@@ -60,16 +61,15 @@ import pytest
 
 @pytest.mark.toffee_functional_coverage(False)
 def test_coverage_definition():
-    # 在这里测试分桶或合并规则，不计入正式功能覆盖率。
-    ...
+    helper = definition.instantiate("helper", capture=False)
+    helper.sample({"state": 0})
+    # 对这个局部覆盖组做断言。
 ```
 
-标记对该测试的 fixture 初始化、测试执行和清理都生效，但不会关闭原生 DUT 覆盖率收集。
-不要把这类人为样本与真实 DUT 的样本放进同一个 session 级共享组。
+标记对该测试的 fixture 初始化、测试执行和清理都生效，共享组也会暂停。暂停保留已完成的
+计数、清掉未完成的时序匹配，原生 RTL 覆盖照常收集。
 
-真实场景里如果另建了一个只用于局部断言的辅助组，可以使用
-`definition.instantiate("helper", capture=False)`。它仍可采样、检查和手动导出，
-但不进入自动汇总。
+`capture=False` 用于独立于 Runner 收集设置的辅助组：照常采样、断言和手动导出。
 
 ### 在合并后增加项目检查
 

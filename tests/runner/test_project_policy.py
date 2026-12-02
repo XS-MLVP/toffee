@@ -29,6 +29,55 @@ def test_synthetic(synthetic):
     assert group['points'][0]['counts'] == {'zero': 1, 'one': 0}
 
 
+@pytest.mark.parametrize('setup', [
+    'shared = make_group()',
+    '@pytest.fixture(scope="session")\ndef group():\n    return make_group()',
+    'shared = None',
+])
+def test_functional_exclusion_pauses_shared_group_sampling(tmp_path, setup):
+    text = '''
+import pytest
+from toffee import Bin, CoverGroupDef, CoverPointDef
+
+def make_group():
+    return CoverGroupDef('states', (CoverPointDef('state', {
+        'first': Bin.values(1), 'middle': Bin.values(2),
+        'path': Bin.transition(1, 2, 3), 'last': Bin.values(3),
+    }),)).instantiate('dut')
+''' + setup + '\n'
+    if not setup.startswith('@pytest.fixture'):
+        text += '''
+@pytest.fixture(scope='session')
+def group():
+    global shared
+    if shared is None:
+        shared = make_group()
+    return shared
+'''
+    text += '''
+@pytest.mark.toffee_functional_coverage(False)
+def test_excluded_first(group):
+    group.sample({'state': 2})
+    assert group.samples == 0
+
+def test_enabled_start(group):
+    group.sample({'state': 1})
+
+@pytest.mark.toffee_functional_coverage(False)
+def test_excluded_middle(group):
+    group.sample({'state': 2})
+    assert group.samples == 1
+
+def test_enabled_end(group):
+    group.sample({'state': 3})
+'''
+    output, _ = run_cli(tmp_path, text, options=('--export-coverage-json',))
+    group, = json.loads((output/'functional-coverage.json').read_text())['groups']
+    assert group['samples'] == 2
+    assert group['gated'] == 0
+    assert group['points'][0]['counts'] == {'first': 1, 'middle': 0, 'path': 0, 'last': 1}
+
+
 def test_project_hook_receives_merged_memory_once_without_json(tmp_path):
     (tmp_path/'conftest.py').write_text('''
 from pathlib import Path

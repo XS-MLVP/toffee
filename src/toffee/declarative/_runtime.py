@@ -90,10 +90,11 @@ class CoverGroup(Generic[S]):
         cls._coverage_group_options = dict(options)
 
     def __init__(self, *, instance: str, illegal_policy: IllegalPolicy = IllegalPolicy.RAISE,
-                 run_id: str | None = None) -> None:
+                 run_id: str | None = None, capture: bool = True) -> None:
         self._compiled = type(self).compile()
         self._engine = self._compiled.schema.instantiate(instance, illegal_policy=illegal_policy,
-                                                         run_id=run_id, contract=self._compiled.sampling_contract)
+                                                          run_id=run_id, contract=self._compiled.sampling_contract,
+                                                          capture=capture)
         self._binding_json: str | None = None
 
     @classmethod
@@ -146,7 +147,7 @@ class CoverGroup(Generic[S]):
              strategy: Literal["auto", "native", "python"] = "auto", abort: object | None = None,
              accumulate: bool = False, overlap: bool = False,
              max_active: int | None = None) -> Self:
-        if self._engine._collector is not None:
+        if self._engine._execution is not None:
             raise RuntimeError("cannot rebind active coverage")
         expected = {field.path: field for field in self._compiled._fields}
         configured, bindings = {}, []
@@ -204,7 +205,7 @@ class SignalCoverGroup(CoverGroup[S]):
              accumulate: bool = False, source_ids: Mapping[str, str] | None = None,
              diagnostics: Literal["off", "summary"] = "off") -> Self:
         from ..ir import resolve_path
-        if self._engine._collector is not None:
+        if self._engine._execution is not None:
             raise RuntimeError("cannot rebind active coverage")
         if not isinstance(pins, self._compiled.sample_type):
             raise DefinitionError("E_BINDING_ROOT", type(self).__name__, "live root has another type")

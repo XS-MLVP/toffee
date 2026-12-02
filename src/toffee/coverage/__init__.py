@@ -13,6 +13,7 @@ from typing import Any, Iterable, Sequence
 from uuid import uuid4
 import warnings
 
+from .._coverage_capture import register as register_capture
 from ..events import LogicValue
 from ..ir import Next, Sequence as TemporalSequence, SignalExpr, Wait, _SequenceState, _advance_sequence
 
@@ -26,6 +27,52 @@ _DIAGNOSTIC_FIELDS = ("started", "completed", "failed", "expired", "aborted", "c
 
 def _empty_pattern_diagnostics():
     return dict.fromkeys((*_DIAGNOSTIC_FIELDS, "unfinished_at_close"), 0)
+
+
+def _report_diagnostics(value: Any) -> Any:
+    """Validate pattern diagnostics loaded from a functional report.
+
+    A report can arrive from another machine, a CI artifact or a merge, so the
+    renderer must never receive unexpected keys or value types.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise CoverageMergeError("coverage pattern diagnostics must be a mapping")
+    for name in ("collected_runs", "uncollected_runs"):
+        count = value.get(name)
+        if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+            raise CoverageMergeError(
+                f"coverage pattern diagnostics {name} must be a non-negative integer")
+    items = value.get("patterns")
+    if not isinstance(items, (list, tuple)):
+        raise CoverageMergeError("coverage pattern diagnostics must contain a patterns list")
+    patterns = []
+    for item in items:
+        if not isinstance(item, Mapping):
+            raise CoverageMergeError("coverage pattern diagnostic must be a mapping")
+        kind = item.get("kind")
+        if kind == "trigger":
+            if item.get("point") is not None or item.get("bin") is not None:
+                raise CoverageMergeError("coverage trigger diagnostic names no point or bin")
+            entry = {"kind": "trigger"}
+        elif kind in ("pattern", "transition"):
+            if not isinstance(item.get("point"), str) or not isinstance(item.get("bin"), str):
+                raise CoverageMergeError(
+                    "coverage pattern diagnostic must name a point and a bin")
+            entry = {"kind": kind, "point": item["point"], "bin": item["bin"]}
+        else:
+            raise CoverageMergeError("coverage pattern diagnostic has an unknown kind")
+        for name in (*_DIAGNOSTIC_FIELDS, "unfinished_at_close"):
+            count = item.get(name)
+            if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+                raise CoverageMergeError(
+                    f"coverage pattern diagnostic {name} must be a non-negative integer")
+            entry[name] = count
+        patterns.append(entry)
+    return {"collected_runs": value["collected_runs"],
+            "uncollected_runs": value["uncollected_runs"],
+            "patterns": patterns}
 
 
 def _merge_diagnostics(left, right):
@@ -830,13 +877,9 @@ class CoverGroupDef:
     ) -> "CoverGroup":
         if type(capture) is not bool:
             raise TypeError('capture must be a boolean')
-        if not capture:
-            from .._coverage_capture import suspended
-            with suspended():
-                return CoverGroup(self, instance, illegal_policy=illegal_policy,
-                                  run_id=run_id, run_metadata=run_metadata, contract=contract)
         return CoverGroup(self, instance, illegal_policy=illegal_policy,
-                          run_id=run_id, run_metadata=run_metadata, contract=contract)
+                          run_id=run_id, run_metadata=run_metadata,
+                          contract=contract, capture=capture)
 
 
 def _validate_percentage(value: float, label: str) -> None:
@@ -1065,9 +1108,12 @@ class CoverGroup:
         run_id: str | None = None,
         run_metadata: Mapping[str, Any] | None = None,
         contract: str | None = None,
+        capture: bool = True,
     ) -> None:
         if not instance:
             raise ValueError("coverage instance name must not be empty")
+        if type(capture) is not bool:
+            raise TypeError("capture must be a boolean")
         self.definition = definition
         self.instance = instance
         for label, value in (("run_id", run_id), ("contract", contract)):
@@ -1099,12 +1145,19 @@ class CoverGroup:
                                              for item in point._named_bins))
         self._binding: Any = None
         self._collector: Any = None
+        self._execution: Any = None
+        self._resume_sampling = False
+        self._capture = capture
+        self._capture_enabled = True
         self._sampling_contract: Any = (None if contract is None else
                                         {"kind": "transaction", "name": contract})
         self._diagnostics: Any = None
         self._collection_complete = True
-        from .._coverage_capture import register
-        register(self)
+        self._register_capture()
+
+    def _register_capture(self) -> None:
+        if self._capture:
+            register_capture(self)
 
     def _new_origin(self) -> None:
         self._origin_id = uuid4().hex
@@ -1136,32 +1189,67 @@ class CoverGroup:
         """
         from .._coverage_runtime import configure
         with self._lock:
-            if self._collector is not None:
+            if self._execution is not None:
                 raise RuntimeError("cannot rebind active coverage")
             self._binding = configure(trigger, fields, abort, strategy, accumulate, contract,
                                       overlap, max_active, diagnostics, root)
         return self
 
     def _start(self, execution: Any) -> None:
-        from .._coverage_runtime import _Collector
         with self._lock:
-            if self._collector is not None:
+            if self._execution is not None:
                 raise RuntimeError("coverage already belongs to an Execution")
             if self._binding is None:
                 raise RuntimeError("Execution coverage must be bound before starting")
-            collector = _Collector(self, execution)
-            collector.start()
-            self._collector = collector
+            self._register_capture()
+            if self._capture_enabled:
+                self._start_collector(execution)
+            self._execution = execution
 
-    def _stop(self) -> None:
+    def _start_collector(self, execution: Any) -> None:
+        from .._coverage_runtime import _Collector
+
+        collector = _Collector(self, execution)
+        collector.start(resume=self._resume_sampling)
+        self._collector = collector
+
+    def _set_capture_enabled(self, enabled: bool) -> bool:
+        """Change the worker's sampling state. Return whether a collector changed."""
         with self._lock:
+            if self._capture_enabled == enabled:
+                return False
+            self._capture_enabled = enabled
+            if enabled:
+                if self._execution is None:
+                    return False
+                self._start_collector(self._execution)
+                return True
             collector = self._collector
-            if collector is not None:
+            if collector is None:
+                self._history.clear()
+                return False
+            self._resume_sampling = True
+            try:
+                collector.reset(counters=False)
+            finally:
                 try:
                     collector.close()
                 finally:
                     self._collector = None
                     self._history.clear()
+            return True
+
+    def _stop(self) -> None:
+        with self._lock:
+            try:
+                if self._collector is not None:
+                    self._collector.close()
+            finally:
+                self._collector = None
+                self._execution = None
+                self._resume_sampling = False
+                self._history.clear()
+                self._register_capture()
 
     def sync(self) -> None:
         """Refresh the Python counters from the current native cumulative snapshot."""
@@ -1175,6 +1263,7 @@ class CoverGroup:
             if self._collector is not None:
                 self._collector.reset(counters=False)
             self._history.clear()
+            self._register_capture()
 
     def inspect(self) -> dict[str, Any]:
         """Read live pattern progress on demand without enabling a history log."""
@@ -1188,9 +1277,12 @@ class CoverGroup:
         details: bool = True,
     ) -> CoverageSample | None:
         with self._lock:
-            if self._collector is not None or (self._sampling_contract is not None
+            if self._execution is not None or (self._sampling_contract is not None
                                                 and self._sampling_contract.get("kind") != "transaction"):
                 raise RuntimeError("cannot manually sample coverage with an Execution sampling contract")
+            self._register_capture()
+            if not self._capture_enabled:
+                return CoverageSample(self.instance, {}, {}, gated=True) if details else None
             return self._sample(sample, metadata=metadata, details=details)
 
     def _sample(
@@ -1539,6 +1631,7 @@ class CoverGroup:
             self._diagnostics = None
             if self._collector is not None:
                 self._collector.publish_diagnostics()
+            self._register_capture()
 
     def report(self) -> dict[str, Any]:
         self.sync()
@@ -1623,18 +1716,17 @@ class CoverGroup:
                 raise CoverageMergeError("coverage report items do not match schema")
             ordered[kind] = tuple(expected[name] for name in names)
         definition = replace(definition, **ordered)
-        from .._coverage_capture import suspended
-        with suspended():
-            group = cls(
-                definition,
-                report["instance"],
-                illegal_policy=report.get("illegal_policy", "raise"),
-            )
+        group = cls(
+            definition,
+            report["instance"],
+            illegal_policy=report.get("illegal_policy", "raise"),
+            capture=False,
+        )
         group.samples = report["samples"]
         group._sampling_contract = _json_value(report.get("sampling_contract"))
         group._sampling_backend = report.get("sampling_backend", "manual")
         group._sampling_fallback = report.get("sampling_fallback")
-        group._diagnostics = _json_value(report.get("diagnostics"))
+        group._diagnostics = _report_diagnostics(report.get("diagnostics"))
         group._collection_complete = report.get("collection_complete", True)
         group.gated = report["gated"]
         group._origins = _json_value(report["origins"])
@@ -1694,6 +1786,7 @@ class CoverGroup:
         with self._lock:
             self._validate_merge(snapshot, require_instance=require_instance)
             self._merge_snapshot(snapshot)
+            self._register_capture()
 
     def _validate_merge(self, snapshot: Mapping[str, Any], *, require_instance: bool = True) -> None:
         if self.definition.digest != snapshot["schema_digest"]:
@@ -1704,7 +1797,7 @@ class CoverGroup:
             raise CoverageMergeError(
                 f"instance mismatch {self.instance!r} != {snapshot['instance']!r}"
             )
-        if self._collector is not None:
+        if self._execution is not None:
             raise CoverageMergeError("cannot merge into active coverage")
         if self._sampling_contract != snapshot.get("sampling_contract"):
             raise CoverageMergeError("coverage sampling contract mismatch")

@@ -2,21 +2,23 @@
 from __future__ import annotations
 
 from collections import Counter
-from contextlib import nullcontext
+from collections.abc import Iterable
 from datetime import datetime, timezone
+from itertools import count
 import json
 from pathlib import Path
 import shutil
 import traceback
 from typing import Any
+from weakref import WeakKeyDictionary
 
 import pytest
 
 from ._artifact_io import fingerprint, write
 from ._runner_artifacts import read_checked
-from ._coverage_capture import capture, live_groups, suspended
+from ._coverage_capture import capture
 from ._verilator_coverage import NativeCollector, merge
-from .coverage import CoverageDatabase
+from .coverage import CoverGroup, CoverageDatabase
 from .coverage.rtl import from_verilator_dat
 from .coverage_report import build_unified_coverage_model, render_unified_coverage_html
 from .outcomes import case_status, phase_record
@@ -50,7 +52,7 @@ def pytest_addoption(parser):
 
 
 def pytest_configure(config):
-    config.addinivalue_line("markers", "toffee_functional_coverage(enabled): exclude synthetic/unit-test groups from automatic measurement; native DUT collection is unaffected")
+    config.addinivalue_line("markers", "toffee_functional_coverage(enabled): enable or pause automatic functional sampling for this test; native DUT collection is unaffected")
     if config.getoption("toffee_output") and not config.option.collectonly:
         plugin = _ExecutionCoverage(config)
         config._toffee_managed_coverage = plugin
@@ -76,49 +78,70 @@ class _WorkerCoverage:
     def __init__(self, root: Path, *, keep: bool, tool: str | None):
         self.root = root
         self.root.mkdir(parents=True, exist_ok=False)
-        self.database = CoverageDatabase()
-        self.case_groups: dict[int, Any] = {}
-        self.persistent_groups: dict[int, Any] = {}
-        self.scope = "session"
+        self._groups: WeakKeyDictionary[CoverGroup, int] = WeakKeyDictionary()
+        self._next_group = count()
+        self._pending: dict[int, CoverGroup] = {}
+        self._snapshots: dict[int, dict[str, Any]] = {}
+        self._enabled = True
         self.keep = keep
         self.case_index = 0
         self.native = NativeCollector(root / "native", keep=keep, tool=tool)
         self.errors: list[str] = []
-        for group in live_groups():
-            self.register(group)
 
-    def register(self, group):
-        if self.scope == "case":
-            if id(group) not in self.persistent_groups:
-                self.case_groups[id(group)] = group
-        else:
-            self.persistent_groups[id(group)] = group
+    def register(self, group: CoverGroup) -> None:
+        key = self._groups.get(group)
+        if key is None:
+            key = next(self._next_group)
+            self._groups[group] = key
+            group._set_capture_enabled(self._enabled)
+        if self._enabled:
+            self._pending[key] = group
 
-    def _collect(self, groups):
-        # Cloning freezes counters and provenance before the case releases its
-        # runtime objects. Reuse the existing schema/origin validation unchanged.
-        with suspended():
-            incoming = CoverageDatabase()
-            for group in groups:
-                incoming.merge(CoverageDatabase.from_dict(CoverageDatabase([group]).report()))
-            self.database.merge(incoming)
-        return incoming
+    def set_enabled(self, enabled: bool) -> None:
+        if self._enabled == enabled:
+            return
+        self._enabled = enabled
+        for group, key in list(self._groups.items()):
+            if group._set_capture_enabled(enabled):
+                self._pending[key] = group
+
+    def _checkpoint(self) -> dict[int, dict[str, Any]]:
+        # Each object contributes only its latest state, including when it
+        # is later released or reset. Retain its report, not its DUT binding.
+        snapshots = {key: group.report() for key, group in self._pending.items()}
+        self._snapshots.update(snapshots)
+        self._pending.clear()
+        return snapshots
+
+    @staticmethod
+    def _database(snapshots: Iterable[dict[str, Any]]) -> CoverageDatabase:
+        database = CoverageDatabase()
+        for snapshot in snapshots:
+            group = CoverGroup.from_report(snapshot)
+            try:
+                existing = database[group.instance]
+            except KeyError:
+                database.add(group)
+            else:
+                existing.merge(group)
+        return database
 
     def end_case(self):
-        groups = list(self.case_groups.values())
-        incoming = self._collect(groups)
-        if self.keep and groups:
-            write(self.root / "cases" / f"{self.case_index:08d}.json", incoming.report())
-        self.case_groups.clear()
+        snapshots = self._checkpoint()
+        if self.keep and snapshots:
+            database = self._database(snapshots.values())
+            write(self.root / "cases" / f"{self.case_index:08d}.json", database.report())
         self.case_index += 1
         self.native.end_case()
 
     def finish(self, status):
-        self._collect(self.persistent_groups.values())
-        self.persistent_groups.clear()
+        self._pending.update((key, group) for group, key in self._groups.items()
+                             if key in self._snapshots)
+        self._checkpoint()
         functional = None
-        if self.database.groups:
-            functional = write(self.root / "functional.json.gz", self.database.report(), compressed=True)
+        if self._snapshots:
+            database = self._database(self._snapshots.values())
+            functional = write(self.root / "functional.json.gz", database.report(), compressed=True)
         native = self.native.finish()
         return dict(version=1, worker=self.root.name, pytest_exitstatus=int(status),
                     functional=functional, native=native, native_inputs=self.native.inputs,
@@ -176,33 +199,27 @@ class _ExecutionCoverage:
         if self.coverage is None:
             yield
             return
-        old_scope = self.coverage.scope
-        self.coverage.scope = "case" if fixturedef.scope == "function" else "session"
-        try:
-            outcome = yield
-            if outcome.excinfo is None:
-                try:
-                    self.coverage.native.discover(outcome.get_result())
-                except Exception:
-                    self.coverage.errors.append(traceback.format_exc())
-                    raise
-        finally:
-            self.coverage.scope = old_scope
+        outcome = yield
+        if outcome.excinfo is None:
+            try:
+                self.coverage.native.discover(outcome.get_result())
+            except Exception:
+                self.coverage.errors.append(traceback.format_exc())
+                raise
 
-    @pytest.hookimpl(hookwrapper=True)
+    @pytest.hookimpl(hookwrapper=True, tryfirst=True)
     def pytest_runtest_protocol(self, item):
         marker = item.get_closest_marker("toffee_functional_coverage")
         if marker is not None and (len(marker.args) != 1 or type(marker.args[0]) is not bool or marker.kwargs):
             raise pytest.UsageError("toffee_functional_coverage requires one boolean argument")
         enabled = marker is None or marker.args[0]
-        if self.coverage:
-            self.coverage.scope = "case"
         try:
-            with nullcontext() if enabled else suspended():
-                yield
+            if self.coverage:
+                self.coverage.set_enabled(enabled)
+            yield
         finally:
             if self.coverage:
-                self.coverage.scope = "session"
+                self.coverage.set_enabled(True)
 
     def pytest_runtest_call(self, item):
         if self.coverage:
@@ -305,8 +322,8 @@ class _ExecutionCoverage:
             if receipt["worker"] != worker or receipt["pytest_exitstatus"] not in (0, 1):
                 raise ValueError(f"invalid worker receipt: {worker}")
             if receipt["functional"]:
-                with suspended():
-                    database.merge(CoverageDatabase.from_dict(read_checked(receipt["functional"], root, compressed=True)))
+                database.merge(CoverageDatabase.from_dict(
+                    read_checked(receipt["functional"], root, compressed=True)))
             worker_builds: set[str] = set()
             for row in receipt["native"]:
                 artifact = row["artifact"]

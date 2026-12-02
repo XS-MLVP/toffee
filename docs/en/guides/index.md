@@ -17,6 +17,7 @@ These guides are organized around project tasks. New users should start with the
 
 | Task | Guide |
 | --- | --- |
+| Start a project or check component dependencies and inheritance | [Initialize and check a verification project](project-layout.md) |
 | Bind signals, structured Bundles, and fixed unpacked arrays | [Signals, Bundles, and arrays](data.md) |
 | Drive single-cycle, multicycle, or overlapping inputs | [Drivers](drivers.md) |
 | Capture outputs without missing brief responses | [Monitors](monitors.md) |

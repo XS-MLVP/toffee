@@ -27,6 +27,7 @@ and delivers results through a handler queue.
 - `lossless` fails explicitly when its queue fills.
 - `latest` drops old queued items to retain recent values.
 - `capture=` must synchronously create an immutable snapshot at the matching phase.
+- A capture reads signals only. `toffee check` uses static analysis to report identifiable DUT writes and Driver submissions in `capture=` as `observation-write`. Schedule follow-up stimulus in the code that coordinates the components.
 - The handler must be `async def`.
 
 A handler receives the captured value, or XEvent when capture is omitted. Handlers can run later;

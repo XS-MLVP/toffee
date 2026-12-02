@@ -1,9 +1,10 @@
-"""The Toffee test runner; pytest and xdist remain execution backends."""
+"""Toffee project commands and the pytest-based runner."""
 from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
 from importlib.util import find_spec
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -20,7 +21,41 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--keep-coverage-inputs", action="store_true")
     run.add_argument("--export-coverage-json", action="store_true")
     run.add_argument("--native-coverage-tool", help="override the Verilator coverage processor")
+    init = commands.add_parser("init", help="create a minimal verification project without a DUT build")
+    init.add_argument("directory", type=Path, nargs="?", default=Path("."))
+    init.add_argument("--dut-package", type=Path, help="existing DUT package directory, relative to the project")
+    check = commands.add_parser("check", help="check project layout, component imports and inheritance")
+    check.add_argument("directory", type=Path, nargs="?", default=Path("."))
+    check.add_argument("--json", action="store_true", help="print structured diagnostics")
     args, forwarded = parser.parse_known_args(argv)
+    if args.command != "run":
+        if forwarded:
+            parser.error(f"unrecognized arguments: {' '.join(forwarded)}")
+        if args.command == "init":
+            from .project import init_project
+
+            try:
+                project = init_project(args.directory, dut_package=args.dut_package)
+            except (OSError, RuntimeError, ValueError) as error:
+                init.error(str(error))
+            print(f"Project: {project.root}\nDUT package: {project.dut_package}")
+            return 0
+        from .project import check_project
+
+        result = check_project(args.directory)
+        if args.json:
+            print(json.dumps({
+                "root": str(result.root), "ok": result.ok, "files_checked": result.files_checked,
+                "diagnostics": [
+                    {"path": item.path.as_posix(), "line": item.line, "code": item.code, "message": item.message}
+                    for item in result.diagnostics
+                ],
+            }, ensure_ascii=False))
+        else:
+            for item in result.diagnostics:
+                print(item)
+            print(f"{result.files_checked} Python file(s) checked, {len(result.diagnostics)} problem(s)")
+        return 0 if result.ok else 1
     if args.workers < 1:
         parser.error("--workers must be positive")
     if find_spec("pytest") is None or args.workers > 1 and find_spec("xdist") is None:

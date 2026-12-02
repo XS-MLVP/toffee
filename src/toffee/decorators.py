@@ -39,6 +39,15 @@ def _declared_program(function, mode, args, kwargs):
         if mode is not ConditionMode.ENTER:
             raise ValueError("condition mode applies only to expression xtrigger; Sequence/FSM already emit discrete terminal events")
         return declared
+    if inspect.isawaitable(declared):
+        close = getattr(declared, "close", None)
+        if close is not None:
+            close()
+        raise TypeError("xtrigger predicates must be synchronous; async def returned an awaitable")
+    if declared is None:
+        raise TypeError("xtrigger predicate returned None; the predicate must return an expression (did you forget a return?)")
+    if not isinstance(declared, (XExpr, int)):
+        raise TypeError(f"xtrigger predicate must return an XExpr, int/bool, or Sequence/FSM; got {type(declared).__name__}")
     return as_expr(declared)
 
 

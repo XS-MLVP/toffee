@@ -10,6 +10,27 @@ class SupportsEval(Protocol):
     def evaluate(self, dut: Any) -> Any: ...
 
 
+# Native ArmClockCycles takes uint64_t; keep Python-side bounds identical so
+# an accepted trigger can always be lowered without SWIG conversion errors.
+MAX_CYCLE_COUNT = (1 << 64) - 1
+
+
+def _validate_cycle_count(
+    value: Any, label: str, *, allow_zero: bool = False
+) -> int:
+    """Reject bool/float/NaN/out-of-range cycle parameters before lowering."""
+
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{label} must be an integer")
+    if value < (0 if allow_zero else 1):
+        raise ValueError(
+            f"{label} must be {'non-negative' if allow_zero else 'positive'}"
+        )
+    if value > MAX_CYCLE_COUNT:
+        raise ValueError(f"{label} must not exceed {MAX_CYCLE_COUNT}")
+    return value
+
+
 class XExpr:
     def as_signed(self) -> "XExpr":
         return CastExpr(self, None, True)
@@ -462,7 +483,11 @@ class WithinStep:
     condition: XExpr
 
     def __post_init__(self) -> None:
-        if self.minimum < 0 or self.maximum < self.minimum:
+        minimum = _validate_cycle_count(
+            self.minimum, "Within minimum", allow_zero=True
+        )
+        maximum = _validate_cycle_count(self.maximum, "Within maximum")
+        if maximum < minimum:
             raise ValueError("Within requires 0 <= minimum <= maximum")
 
 
@@ -472,8 +497,7 @@ class HoldStep:
     cycles: int
 
     def __post_init__(self) -> None:
-        if self.cycles <= 0:
-            raise ValueError("Hold cycles must be positive")
+        _validate_cycle_count(self.cycles, "Hold cycles")
 
 
 @dataclass(frozen=True, slots=True)

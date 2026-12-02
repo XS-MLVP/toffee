@@ -364,6 +364,70 @@ async def test_enum_pattern_shape_and_merge_of_python_and_native_evidence():
         native.close()
 
 
+def test_derived_groups_opt_out_of_the_active_collector():
+    from toffee import CoverGroup
+    from toffee._coverage_capture import capture
+
+    definition = CoverGroupDef("collect", (CoverPointDef("value", {"zero": Bin.values(0)}),))
+    seen = []
+
+    class Sink:
+        def register(self, group):
+            seen.append(group)
+
+    with capture(Sink()):
+        counted = definition.instantiate("counted")
+        ignored = definition.instantiate("ignored", capture=False)
+        derived = CoverGroup.from_report(counted.report())
+        ignored.sample({"value": 0})
+        derived.sample({"value": 0})
+
+    assert seen == [counted]
+    assert ignored.samples == derived.samples == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strategy", ["python", "native"])
+async def test_pause_of_bound_coverage_preserves_counts_and_clears_pending_pattern(strategy):
+    if strategy == "native":
+        xspcomm = pytest.importorskip("xspcomm")
+        clock = xspcomm.XClock(lambda _: 0)
+        backend = XCommClockBackend(clock)
+        value = xspcomm.XData(8, xspcomm.XData.InOut)
+    else:
+        clock = object()
+        backend = MemoryBackend(clock)
+        value = SimpleNamespace(value=0)
+    cover = CoverGroupDef("resume", (CoverPointDef("value", {
+        "one": Bin.values(1), "two": Bin.values(2), "path": Bin.transition(1, 2),
+    }),)).instantiate("dut").bind(
+        trigger=RisingEdge(clock), fields={"value": value},
+        strategy=strategy, diagnostics="summary",
+    )
+    try:
+        async with Execution(backend, coverage=[cover]):
+            value.value = 1
+            await ClockCycles(clock, 1)
+            cover._set_capture_enabled(False)
+            assert cover.report()["samples"] == 1
+            assert backend.watcher_count == 0
+            value.value = 2
+            await ClockCycles(clock, 1)
+            assert cover.report()["samples"] == 1
+            cover._set_capture_enabled(True)
+            await ClockCycles(clock, 1)
+        report = cover.report()
+        assert report["samples"] == 2
+        assert report["points"][0]["counts"] == {"one": 1, "two": 1, "path": 0}
+        diagnostics = report["diagnostics"]
+        assert diagnostics["collected_runs"] == 1
+        pattern, = diagnostics["patterns"]
+        assert pattern["started"] == pattern["cleared"] == 1
+        assert pattern["completed"] == pattern["unfinished_at_close"] == 0
+    finally:
+        backend.close()
+
+
 @pytest.mark.asyncio
 async def test_exhausted_pattern_capacity_is_marked_incomplete_in_html(tmp_path):
     from toffee import CoverageDatabase, Hold, generate_unified_coverage_site

@@ -36,16 +36,17 @@ Paths below are relative to this run's `--output`. `manifest.json` records artif
 | Path | Creation conditions and contents |
 | --- | --- |
 | `manifest.json` | Run state, test verdict, artifacts, and completeness; failure details depend on the failing phase |
-| `coverage.html` | Aggregate report when functional or native coverage exists; absent without coverage |
+| `coverage.html` | Aggregate report when functional or native coverage exists; the Verilator RTL summary reads the merged DAT directly |
 | `functional-coverage.json` | Functional data exists and `--export-coverage-json` is enabled |
 | `native/<build-id>/coverage.dat` | Complete native counts merged by DUT build identity |
-| `native/<build-id>/coverage.info` | Line and branch coverage when the native tool supports LCOV export |
 | `_workers/` | Intermediate inputs; removed after successful commit by default, retained on request or aggregation failure |
 
 The default does not export JSON per test. Explicit `write_json()` calls are unaffected.
 Native counts from different DUT builds never merge together; each build retains one final
 `coverage.dat`. Merging retains zero-hit points, toggles, and other native counts, and verifies
 that output counts equal the sum of inputs.
+The Runner no longer exports an intermediate `coverage.info`. To generate source details, pass the
+merged DAT to [`toffee-coverage-report --verilator-dat`](../guides/coverage.md). Existing LCOV files can still be imported separately.
 
 <a id="uncertain-outcome"></a>
 

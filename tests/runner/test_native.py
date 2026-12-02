@@ -63,9 +63,12 @@ def test_native_serial_parallel_counts_zero_points_and_cleanup(tmp_path):
         measurement = points(native)
         assert sorted(measurement.values()) == [0, 280, 820]
         assert not (output / "_workers").exists()
-        info, = output.glob("native/*/coverage.info")
-        text = info.read_text()
-        assert "DA:1,820" in text and "DA:3,0" in text and "DA:2," not in text
+        assert not list(output.glob("native/*/coverage.info"))
+        assert {row["kind"] for row in manifest["artifacts"]} == {"native", "html"}
+        text = (output / "coverage.html").read_text()
+        assert "50.0% · 1 / 2 source lines" in text
+        assert "<td>branch</td><td>branch point</td><td>0 / 1</td>" in text
+        assert "<td>toggle</td><td>toggle point</td><td>1 / 1</td>" in text
         measurements.append(measurement)
     assert measurements[0] == measurements[1]
 
@@ -110,7 +113,9 @@ def test_toggle_only_tables_are_retained_without_fake_line_hits(tmp_path):
     native, = output.glob("native/*/coverage.dat")
     assert list(points(native).values()) == [14]
     assert not list(output.glob("native/*/coverage.info"))
-    assert (output / "coverage.html").is_file()
+    text = (output / "coverage.html").read_text()
+    assert "Source-line coverage unavailable in this input" in text
+    assert "<td>toggle</td><td>toggle point</td><td>1 / 1</td>" in text
 
 
 def test_duplicate_worker_native_receipt_is_rejected(tmp_path):

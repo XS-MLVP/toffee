@@ -9,7 +9,7 @@ description = "Asyncio-native simulation triggers backed by xcomm"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MulanPSL-2.0"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "src/toffee/_vendor/coverview/LICENSE", "src/toffee/_vendor/coverview/THIRD-PARTY-NOTICES.txt"]
 authors = [{name = "XS-MLVP"}]
 dependencies = ["uc-xcomm>=2.0,<3"]
 
@@ -45,7 +45,7 @@ toffee-coverage-report = "toffee.coverage_report:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-toffee = ["templates/*.html", "templates/*.css", "py.typed"]
+toffee = ["templates/*.html", "templates/*.css", "templates/*.js", "_vendor/coverview/*", "py.typed"]
 
 [tool.setuptools_scm]
 fallback_version = "2.0.0.dev0"

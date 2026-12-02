@@ -1,6 +1,7 @@
 include LICENSE README.md README.en.md CONTRIBUTING.md pyproject.toml mkdocs.yml requirements-docs.txt
 include .github/native-dependencies.json
-recursive-include src *.py *.html *.css
+recursive-include src *.py *.html *.css *.js
+recursive-include src/toffee/_vendor/coverview LICENSE *.txt *.md *.patch
 recursive-include scripts *.py
 recursive-include tests *.py *.md
 recursive-include docs *.md

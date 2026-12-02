@@ -35,15 +35,16 @@ python3 -m toffee run [Toffee 选项] [pytest 参数]
 | 路径 | 生成条件与内容 |
 | --- | --- |
 | `manifest.json` | 记录运行状态、测试判定、产物与完整性；失败信息视失败阶段保留 |
-| `coverage.html` | 存在功能或原生覆盖数据时生成的汇总报告；没有覆盖数据时不会生成 |
+| `coverage.html` | 存在功能或原生覆盖数据时生成的汇总报告；Verilator RTL 摘要直接读取合并后的 DAT |
 | `functional-coverage.json` | 有功能覆盖数据且启用 `--export-coverage-json` 时生成 |
 | `native/<build-id>/coverage.dat` | 按 DUT 构建身份合并的完整原生计数 |
-| `native/<build-id>/coverage.info` | 原生工具支持 LCOV 导出时生成的行、分支覆盖数据 |
 | `_workers/` | 中间输入；成功提交后默认回收，启用保留选项或汇总失败时保留可用文件 |
 
 默认不逐例导出 JSON。测试里显式调用的 `write_json()` 不受这个默认值影响。
 不同 DUT 构建的原生计数不互相合并；同一构建最终保留一份 `coverage.dat`。
 合并保留零点、toggle 及其他原生计数，并核对输出计数等于输入之和。
+Runner 不再导出中间的 `coverage.info`。生成源码详情时，将合并后的 DAT 传给
+[`toffee-coverage-report --verilator-dat`](../guides/coverage.md)；已有 LCOV 文件仍可单独导入。
 
 <a id="uncertain-outcome"></a>
 

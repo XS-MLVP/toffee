@@ -5,7 +5,7 @@ from enum import Enum
 from typing import Any, Callable, Generic, TypeVar
 
 from .events import XEvent
-from .ir import FsmSpec, SequenceSpec, XExpr
+from .ir import FsmSpec, SequenceSpec, XExpr, _validate_cycle_count
 
 E = TypeVar("E", bound=XEvent)
 
@@ -84,8 +84,7 @@ class ClockCycles(XTrigger[XEvent]):
     cycles: int
 
     def __post_init__(self) -> None:
-        if self.cycles <= 0:
-            raise ValueError("ClockCycles cycles must be positive")
+        _validate_cycle_count(self.cycles, "ClockCycles cycles")
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,8 +112,7 @@ class SimTimeout(XTrigger[XEvent]):
     clock: Any
 
     def __post_init__(self) -> None:
-        if self.cycles <= 0:
-            raise ValueError("SimTimeout cycles must be positive")
+        _validate_cycle_count(self.cycles, "SimTimeout cycles")
 
 
 @dataclass(frozen=True, slots=True)

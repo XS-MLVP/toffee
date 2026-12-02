@@ -36,6 +36,7 @@ from .ir import (
     _evaluate_condition,
     _operand_types,
     _uses_typed,
+    _validate_cycle_count,
     expression_type,
 )
 from .triggers import (
@@ -222,10 +223,16 @@ class MemoryBackend:
     def arm(self, trigger: XTrigger[Any]) -> BackendHandle:
         if self._closed:
             raise RuntimeError("backend is closed")
-        if _trigger_uses_comb_stable(trigger):
-            sample = trigger if isinstance(trigger, CombStable) else trigger.sample
-            if sample.source is not None and not _same_source(sample.source, self.clock):
-                raise ValueError("CombStable source must belong to its Execution backend")
+        _validate_trigger(trigger)
+        source = _trigger_clock_source(trigger)
+        if source is not None and not _same_source(source, self.clock):
+            if self.clock is None:
+                raise ValueError(
+                    "clockless backend cannot arm a trigger bound to a clock source"
+                )
+            raise ValueError(
+                "trigger source must belong to its Execution backend"
+            )
         if self._free_slots:
             slot = self._free_slots.pop()
             self._generations[slot] += 1
@@ -684,6 +691,7 @@ class XCommClockBackend:
     def _arm(self, trigger: XTrigger[Any]) -> BackendHandle:
         if self._closed:
             raise RuntimeError("backend is closed")
+        _validate_trigger(trigger)
         # Standalone backend calls hold the same native lease until close().
         # Execution takes it eagerly in acquire(), before registering work.
         self._engine.AcquireClock()
@@ -982,33 +990,41 @@ class XCommClockBackend:
     def clear_execution_state(self) -> None:
         """Clear per-Execution native state without closing this backend."""
 
-        if self._native_handles or self._engine.ActiveCount() or self._coverage_collectors:
-            raise RuntimeError(
-                "cannot reset backend runtime with active watchers"
-            )
-        self._engine.ClearExecutionState()
-        self._native_handles.clear()
-        self._triggers.clear()
-        self._program_cache.clear()
-        self._program_cache_sources.clear()
-        self._collection_threshold = 256
-        self._python_last_condition.clear()
-        self.tick = int(self.clock.GetHalfTick())
-        self.phase = _xcomm_phase(self.clock.GetPhase())
+        try:
+            if self._native_handles or self._engine.ActiveCount() or self._coverage_collectors:
+                raise RuntimeError(
+                    "cannot reset backend runtime with active watchers"
+                )
+            self._engine.ClearExecutionState()
+            self._native_handles.clear()
+            self._triggers.clear()
+            self._program_cache.clear()
+            self._program_cache_sources.clear()
+            self._collection_threshold = 256
+            self._python_last_condition.clear()
+            self.tick = int(self.clock.GetHalfTick())
+            self.phase = _xcomm_phase(self.clock.GetPhase())
+        finally:
+            # Callback failures consumed by this Execution must not leak into
+            # the next one even when the reset above itself failed.
+            self._clear_callback_exceptions()
 
     def close(self) -> None:
-        if self._closed:
-            return
-        if self._owner is not None or self._coverage_collectors:
-            raise RuntimeError("release the owning Execution before closing its backend")
-        self._engine.Clear()
-        self._engine.ReleaseClock()
-        self._native_handles.clear()
-        self._triggers.clear()
-        self._program_cache.clear()
-        self._program_cache_sources.clear()
-        self._python_last_condition.clear()
-        self._closed = True
+        try:
+            if self._closed:
+                return
+            if self._owner is not None or self._coverage_collectors:
+                raise RuntimeError("release the owning Execution before closing its backend")
+            self._engine.Clear()
+            self._engine.ReleaseClock()
+            self._native_handles.clear()
+            self._triggers.clear()
+            self._program_cache.clear()
+            self._program_cache_sources.clear()
+            self._python_last_condition.clear()
+            self._closed = True
+        finally:
+            self._clear_callback_exceptions()
 
     def refresh_comb(self) -> None:
         """Propagate writes made at the current stable phase."""
@@ -1032,10 +1048,47 @@ class XCommClockBackend:
     def program_cache_size(self) -> int:
         return len(self._program_cache)
 
-    def _raise_callback_exception(self) -> None:
+    def _consume_callback_exceptions(self) -> list[BaseException]:
         errors = getattr(self.clock, "exceptions", None)
-        if errors:
-            raise errors[0]
+        if not errors:
+            return []
+        # xspcomm appends every callback failure to clock.exceptions and never
+        # removes it. Consume exactly the entries observed here: a failure
+        # appended by a concurrent callback after this snapshot stays for the
+        # next report.
+        pending = list(errors)
+        if isinstance(errors, list):
+            del errors[: len(pending)]
+        else:
+            try:
+                self.clock.exceptions = []
+            except AttributeError:
+                pass
+        return pending
+
+    def _clear_callback_exceptions(self) -> None:
+        errors = getattr(self.clock, "exceptions", None)
+        if not errors:
+            return
+        if isinstance(errors, list):
+            del errors[:]
+        else:
+            try:
+                self.clock.exceptions = []
+            except AttributeError:
+                pass
+
+    def _raise_callback_exception(self) -> None:
+        pending = self._consume_callback_exceptions()
+        if not pending:
+            return
+        if len(pending) == 1:
+            raise pending[0]
+        # One native batch may run several failing callbacks. Report all of
+        # them instead of silently dropping every failure after the first.
+        raise BaseExceptionGroup(
+            f"{len(pending)} xspcomm callback failures", pending
+        )
 
     def _require_clock_source(self, source: Any) -> None:
         if _same_source(source, self.clock):
@@ -1578,10 +1631,88 @@ def _sample_matches(sample: Any, phase: XPhase, clock: Any) -> bool:
     return False
 
 
-def _trigger_uses_comb_stable(trigger: XTrigger[Any]) -> bool:
-    return isinstance(trigger, CombStable) or isinstance(
-        getattr(trigger, "sample", None), CombStable
-    )
+_PHASE_TRIGGER_TYPES = (RisingEdge, FallingEdge, DriveStable, CombStable)
+_SAMPLED_TRIGGER_TYPES = (
+    Value,
+    ValueChange,
+    CompiledTrigger,
+    PythonPredicateTrigger,
+)
+
+
+def _require_clock_source(source: Any, label: str) -> None:
+    if source is None:
+        raise ValueError(f"{label} requires a non-None clock source")
+
+
+def _validate_sample(sample: Any, owner: str) -> None:
+    if sample is None:
+        raise ValueError(
+            f"{owner} requires an explicit sample= or Execution(default_sample=...)"
+        )
+    if not isinstance(sample, _PHASE_TRIGGER_TYPES):
+        raise TypeError(
+            f"{owner} sample must be RisingEdge, FallingEdge, DriveStable, "
+            f"or CombStable, got {type(sample).__name__}"
+        )
+    if isinstance(sample, CombStable):
+        return
+    _require_clock_source(sample.source, f"{owner} sample")
+
+
+def _validate_program_cycles(program: Any) -> None:
+    if not isinstance(program, SequenceSpec):
+        return
+    for step in program.steps:
+        if isinstance(step, WithinStep):
+            _validate_cycle_count(
+                step.minimum, "Within minimum", allow_zero=True
+            )
+            _validate_cycle_count(step.maximum, "Within maximum")
+        elif isinstance(step, HoldStep):
+            _validate_cycle_count(step.cycles, "Hold cycles")
+
+
+def _validate_trigger(trigger: XTrigger[Any]) -> None:
+    """Reject triggers the native and memory backends cannot both execute.
+
+    Value-like triggers may postpone their sample until an Execution supplies
+    ``default_sample``, so a missing sample is only invalid when the trigger is
+    handed directly to a backend.
+    """
+
+    if isinstance(trigger, (RisingEdge, FallingEdge, DriveStable)):
+        _require_clock_source(trigger.source, type(trigger).__name__)
+    elif isinstance(trigger, ClockCycles):
+        _require_clock_source(trigger.source, "ClockCycles")
+        _validate_cycle_count(trigger.cycles, "ClockCycles cycles")
+    elif isinstance(trigger, SimTimeout):
+        _require_clock_source(trigger.clock, "SimTimeout")
+        _validate_cycle_count(trigger.cycles, "SimTimeout cycles")
+    elif isinstance(trigger, _SAMPLED_TRIGGER_TYPES):
+        _validate_sample(trigger.sample, type(trigger).__name__)
+        if isinstance(trigger, CompiledTrigger):
+            _validate_program_cycles(trigger.program)
+
+
+def _trigger_clock_source(trigger: XTrigger[Any]) -> Any:
+    """Return the clock source a trigger binds to, or None when it has none.
+
+    Mirrors the native ``_require_clock_source`` contract: a non-None source
+    must be the backend's clock, while sources that may legitimately default
+    (CombStable.source / a missing sample) are unconstrained.
+    """
+
+    sample = getattr(trigger, "sample", None)
+    if sample is not None:
+        return _trigger_clock_source(sample)
+    if isinstance(trigger, (RisingEdge, FallingEdge, DriveStable, CombStable)):
+        return trigger.source
+    if isinstance(trigger, ClockCycles):
+        return trigger.source
+    if isinstance(trigger, SimTimeout):
+        return trigger.clock
+    return None
 
 
 def _trigger_uses_drive_stable(trigger: XTrigger[Any]) -> bool:

@@ -218,6 +218,10 @@ class ReadyValidMonitor(_SubscriptionMonitor[T]):
     ) -> None:
         if interface.role is not Role.MONITOR:
             raise ValueError("ReadyValidMonitor requires role=MONITOR")
+        if decoder is not None and (
+            not callable(decoder) or inspect.iscoroutinefunction(decoder)
+        ):
+            raise TypeError("monitor decoder must be synchronous and callable")
         super().__init__(delivery=delivery, capacity=capacity)
         self.interface = interface
         self.decoder = decoder
@@ -237,6 +241,11 @@ class ReadyValidMonitor(_SubscriptionMonitor[T]):
                 self._candidates.pop(candidate.rising.registration_id, None)
                 reactor.cancel(candidate.rising)
             value = candidate.value if self.decoder is None else self.decoder(candidate.value)
+            if self.decoder is not None and inspect.isawaitable(value):
+                close = getattr(value, "close", None)
+                if close is not None:
+                    close()
+                raise TypeError("monitor decoder must be synchronous")
             self._put(Transfer(event=event, value=value))
 
         return BoundSubscriptionSpec(

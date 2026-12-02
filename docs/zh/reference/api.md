@@ -47,7 +47,7 @@ Backend 扩展协议与底层推进类型放在本页最后；编写普通测试
 | `@xtrigger` | 编译到原生 IR 的条件/Sequence/FSM |
 | `@pytrigger` | 明确的 Python 条件函数 fallback |
 | `Next(expr)` | Sequence 中严格的相邻 sample 条件，失配重新等待起点 |
-| `Bin.transition(*values, overlap=True)` | 相邻采样值的转移 bin，复用 Sequence 匹配语义 |
+| `Bin.transition(*values, overlap=True)` | 相邻采样值的转移 bin；`overlap=True` 按所有窗口计数，`overlap=False` 使用 KMP failure fallback，成功匹配不重叠 |
 | `CoverGroup.bind(trigger=..., fields=..., strategy="auto", accumulate=False, overlap=False, max_active=None, diagnostics="off")` | 配置被动采集；复杂模式显式启用有界并发，汇总诊断可选；由 `Execution(coverage=[group])` 管理 |
 | `CoverGroup.sync()` / `clear_history()` | 同步原生统计；仅清除未完成匹配 |
 | `CoverGroup.inspect()` | Execution 内按需读取当前步骤/状态与等待进度，不保存轨迹，也不要求开启诊断 |

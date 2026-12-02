@@ -1,7 +1,7 @@
 {
   "xcomm": {
     "repository": "XS-MLVP/xcomm",
-    "ref": "595e1ca33d6c11e980e934a72030ea2832018d0a",
+    "ref": "cadf7dbf2b4e1985206c347d0109f95629533852",
     "package_version": "2.0.0",
     "native_abi": 6,
     "coverage_protocol": 5,

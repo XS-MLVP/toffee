@@ -99,8 +99,11 @@ Bin.illegal(Bin.range(12, 15))
 “相邻”指相邻调用；绑定时钟时，指相邻的指定采样阶段。中间插入其他状态不会命中。
 
 默认允许滑动重叠：对 `Bin.transition(1, 1)` 连续采样三次 1，命中两次。
-`overlap=False` 则在完成后从下一个 sample 重新开始，只命中一次。`at_least` 始终是
-累计命中目标；例如三拍保持可写 `Bin.transition(1, 1, 1)`。
+`overlap=False` 使用 KMP failure fallback：两个成功匹配不重叠，完成样本不复用；
+失败的部分匹配按最长 border 回退，失配样本可以继续参与后续匹配。对
+`Bin.transition(1, 2, 1, 2, 3)`，流 `[1, 2, 1, 2, 1, 2, 3]` 命中一次；简单地从首值
+重启会漏掉这次命中。`at_least` 始终是累计命中目标；例如三拍保持可写
+`Bin.transition(1, 1, 1)`。
 
 门控屏蔽和依赖字段的 X/Z 会断开该点的转移历史。ignore bin 只影响分类，不能删除
 时间：`1, 9, 2` 即使忽略 9，也不会命中 `1→2`。未知数据记录在点的 `unknown` 统计中。
@@ -256,6 +259,7 @@ group.bind(
 ```
 
 - `overlap=False` 为默认值。已有匹配期间不接受新起点，完成周期也不复用为新起点。
+  `Bin.transition(overlap=False)` 是例外：失败样本按 KMP border 回退，见上面的“相邻转移”一节。
 - `overlap=True` 必须显式指定正整数 `max_active`；只适用于编译的 Sequence/FSM。
   重叠 Sequence 以 `Wait` 开头，每次采样起点为真都可以启动一次；不自动改为边沿检测。
 - FSM 从 start 状态进入其他状态时启动一个实例；start 自环不创建实例。

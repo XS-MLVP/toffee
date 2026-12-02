@@ -581,6 +581,9 @@ Cache 义务见[验证计划](../examples/integration/cache/verification_plan.js
 
 未新增公开 Binding 类。默认按 Execution 清统计；显式 `accumulate=True` 保留完成计数，
 两种方式都重建匹配历史。report/sync 对 native 累计快照计算差量，reset 同时更新 epoch。
+2026-12 起 `Bin.transition(overlap=False)` 使用 KMP 语义：成功匹配不重叠，失败样本
+按最长 border 回退。Python 采样和 xcomm `KmpNext` 实现该语义；没有 `KmpNext` 的
+native 构建在 `auto` 下整组回退 Python，显式 `native` 会报告需要支持 KMP 的 xcomm。
 退出时先停止推进，再同步并释放覆盖注册，最后清后端程序缓存。部分启动失败、用例异常、
 取消与快照错误均走同一清理路径。绑定层检查采样契约，禁止不兼容的累计和合并。
 

@@ -47,7 +47,7 @@ See [Execution reference](execution.md) for parameters, defaults, and resource c
 | `@xtrigger` | Conditions/Sequence/FSM compiled into native IR |
 | `@pytrigger` | Explicit Python predicate fallback |
 | `Next(expr)` | Strictly adjacent Sequence sample; mismatch restarts at the beginning |
-| `Bin.transition(*values, overlap=True)` | Adjacent-sample transition bin reusing Sequence matching semantics |
+| `Bin.transition(*values, overlap=True)` | Adjacent-sample transition bin; `overlap=True` counts every window, `overlap=False` uses KMP failure fallback with non-overlapping successes |
 | `CoverGroup.bind(trigger=..., fields=..., strategy="auto", accumulate=False, overlap=False, max_active=None, diagnostics="off")` | Configure passive collection, optional bounded concurrent patterns and diagnostics, managed by Execution |
 | `CoverGroup.sync()` / `clear_history()` | Synchronize native statistics / clear incomplete matches only |
 | `CoverGroup.inspect()` | Inspect current steps, states, and progress inside Execution without traces or enabled diagnostics |

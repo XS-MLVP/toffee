@@ -1,4 +1,4 @@
-"""Render Toffee functional coverage, RTL summaries, and LCOV source views."""
+"""Render Toffee functional coverage, RTL summaries, and Coverview source views."""
 
 from __future__ import annotations
 
@@ -273,13 +273,22 @@ def render_unified_coverage_html(
     template: str | Path | None = None,
 ) -> Path:
     """Render a self-contained HTML file with no runtime dependencies."""
+    return _render_unified_coverage_html(model, Path(output), template=template)
 
+
+def _render_unified_coverage_html(
+    model: Mapping[str, Any],
+    destination: Path,
+    *,
+    template: str | Path | None = None,
+    coverview_section: str = "",
+    has_coverview: bool = False,
+) -> Path:
     template_path = (
         Path(__file__).with_name("templates") / "unified_coverage.html"
         if template is None
         else Path(template)
     )
-    destination = Path(output)
     if destination.resolve() == template_path.resolve() or (
         destination.exists() and template_path.exists() and destination.samefile(template_path)
     ):
@@ -302,9 +311,11 @@ def render_unified_coverage_html(
     replacements = {"TITLE": _escape_html(title), "REPORT_JSON": payload,
                     "PAGE_SIZE": str(navigation.PAGE_SIZE),
                     "GENERATED": _escape_html(str(model.get("generated_at", ""))),
-                    "RTL_SUMMARY": navigation.native_section(rtl, links, prefix="") + _rtl_summary(rtl),
+                    "RTL_SUMMARY": (navigation.native_section(rtl, links, prefix="")
+                                    + coverview_section + _rtl_summary(rtl)),
                     "LCOV_SUMMARY": _single_lcov(line),
-                    "OVERVIEW": navigation.overview(functional, line, rtl, links, site=False),
+                    "OVERVIEW": navigation.overview(functional, line, rtl, links, site=False,
+                                                    has_coverview=has_coverview),
                     "FUNCTIONAL_INDEX": navigation.group_directory(functional, group_ids.__getitem__),
                     "SITE_CSS": (templates / "coverage_site.css").read_text(encoding="utf-8"),
                     "NAV_CSS": (templates / "coverage_navigation.css").read_text(encoding="utf-8"),
@@ -632,8 +643,7 @@ def generate_unified_coverage_site(
         data = _read_lcov(Path(path))
         line_reports.append(_summarize_lcov(Path(path), data, name=name))
         lcov_viewers.append(_coverview.from_lcov(data, name=name, root=source_root, maps=maps, site=resolved_site))
-    has_coverview = any(report is not None for _, report in coverview_reports)
-    if has_coverview or any(lcov_viewers):
+    if any(lcov_viewers):
         viewer = _coverview.viewer_template()
     site = root
     root = _prepare_site(site)
@@ -718,46 +728,58 @@ def generate_unified_coverage_site(
                 f'<td>{report["lines_found"]}</td><td>{len(report["files"])}</td></tr>'
             )
         line_body = navigation.native_section(rtl_coverage, links, prefix="../")
-        if coverview_reports:
-            directory = root / "line" / "coverview"
-            if has_coverview:
-                directory.mkdir(parents=True)
-            entries = []
-            for index, (name, report) in enumerate(coverview_reports, start=1):
-                entries.append(f'<h3>{_escape_html(name)}</h3>')
-                if report is None:
-                    entries.append('<p>No Verilator RTL coverage points with a source location.</p>')
-                    continue
-                filename = f"{index}-{_site_slug(name)}.html"
-                (directory / filename).write_text(_coverview.render_report(viewer, report), encoding="utf-8")
-                entries.append(_coverview_entry(f"coverview/{filename}", report))
-            line_body += ('<section id="coverview"><h2>Verilator source coverage</h2>'
-                          '<p>Source lines are counted once using the recorded line and branch spans. '
-                          'Individual branch outcomes are shown separately.</p>' + ''.join(entries) + '</section>')
+        coverview_section, coverview_pages = _write_verilator_viewers(root / "line" / "coverview", coverview_reports)
+        line_body += coverview_section
         line_body += _rtl_summary(rtl_coverage)
-        line_body += '<section id="lcov"><h2>LCOV line coverage</h2>'
         if line_rows:
             line_body += (
+                '<section id="lcov"><h2>LCOV line coverage</h2>'
                 '<p class="muted">Select a provider and source file for execution counts and missed-line navigation.</p>'
                 '<div class="table-scroll"><table><thead><tr><th>Provider</th><th>Coverage</th><th>Hit</th>'
                 '<th>Found</th><th>Files</th></tr></thead><tbody>'
                 + "".join(line_rows)
-                + "</tbody></table></div>"
+                + "</tbody></table></div></section>"
             )
-        else:
-            line_body += '<p class="muted">No LCOV tracefile input.</p>'
         _write_site_page(
-            root / "line" / "index.html", "RTL & line coverage", line_body + '</section>', root_prefix="../", section="rtl"
+            root / "line" / "index.html", "RTL & line coverage", line_body, root_prefix="../", section="rtl"
         )
 
         overview = navigation.overview(functional, line_reports, rtl_coverage, links, site=True,
-                                       has_coverview=has_coverview)
+                                        has_coverview=bool(coverview_pages))
         _write_site_page(root / "index.html", title, overview, root_prefix="", section="overview")
         _commit_site(root, site)
     except BaseException:
         shutil.rmtree(root, ignore_errors=True)
         raise
     return site / "index.html"
+
+
+def _write_verilator_viewers(
+    directory: Path,
+    reports: Iterable[tuple[str, _coverview.CoverviewReport | None]],
+    *,
+    back_href: str = "../index.html",
+) -> tuple[str, list[Path]]:
+    """Write one offline source view per dataset, with links relative to the RTL page."""
+    viewer = None
+    entries, pages = [], []
+    for index, (name, report) in enumerate(reports, start=1):
+        entries.append(f'<h3>{_escape_html(name)}</h3>')
+        if report is None:
+            entries.append('<p>No Verilator RTL coverage points with a source location.</p>')
+            continue
+        if viewer is None:
+            viewer = _coverview.viewer_template(back_href=back_href)
+            directory.mkdir(parents=True)
+        page = directory / f"{index}-{_site_slug(name)}.html"
+        page.write_text(_coverview.render_report(viewer, report), encoding="utf-8")
+        pages.append(page)
+        entries.append(_coverview_entry(f"{directory.name}/{page.name}", report))
+    if not entries:
+        return "", pages
+    return ('<section id="coverview"><h2>Verilator source coverage</h2>'
+            '<p>Source lines are counted once using the recorded line and branch spans. '
+            'Individual branch outcomes are shown separately.</p>' + ''.join(entries) + '</section>'), pages
 
 
 def _coverview_entry(href: str, report: _coverview.CoverviewReport) -> str:
@@ -784,9 +806,9 @@ def _escape_html(value: str) -> str:
 
 
 def _single_lcov(reports: Sequence[Mapping[str, Any]]) -> str:
-    parts = ['<section id="lcov"><h2>LCOV line coverage</h2>']
     if not reports:
-        parts.append('<p class="muted">No LCOV tracefile input.</p>')
+        return ""
+    parts = ['<section id="lcov"><h2>LCOV line coverage</h2>']
     for index, report in enumerate(reports):
         rows = []
         files = sorted(report["files"], key=lambda file: (file["lines_hit"] == file["lines_found"], file["path"]))

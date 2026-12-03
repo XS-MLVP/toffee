@@ -183,7 +183,8 @@ def overview(functional: Mapping[str, Any] | None, line_reports: Sequence[Mappin
     if links:
         rtl.append('<p>Native simulator reports and viewers available.</p>')
     if has_coverview:
-        rtl.append('<p>Verilator source details available in Coverview.</p>')
+        href = 'line/index.html#coverview' if site else '#coverview'
+        rtl.append(f'<a class="action" href="{href}">View Verilator source coverage in Coverview</a>')
     if rtl or line_reports:
         rtl.append(f'<a class="action primary" href="{rtl_href}">Browse RTL coverage</a>')
     return ('<section aria-label="Coverage overview" class="coverage-overview">'

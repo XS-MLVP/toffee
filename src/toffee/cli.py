@@ -33,6 +33,9 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--keep-coverage-inputs", action="store_true")
     run.add_argument("--export-coverage-json", action="store_true")
     run.add_argument("--native-coverage-tool", help="override the Verilator coverage processor")
+    run.add_argument("--no-coverview", action="store_true", help="skip the Verilator source coverage pages")
+    run.add_argument("--coverview-source-root", type=Path, metavar="DIR",
+                     help="directory containing RTL sources for Coverview (default: pytest root directory)")
     init = commands.add_parser("init", help="create a minimal verification project without a DUT build")
     init.add_argument("directory", type=Path, nargs="?", default=Path("."))
     init.add_argument("--dut-package", type=Path, help="existing DUT package directory, relative to the project")
@@ -95,6 +98,10 @@ def main(argv: list[str] | None = None) -> int:
             command.append("--toffee-export-coverage-json")
         if args.native_coverage_tool:
             command.append(f"--toffee-native-coverage-tool={args.native_coverage_tool}")
+        if args.no_coverview:
+            command.append("--toffee-no-coverview")
+        if args.coverview_source_root is not None:
+            command.extend(["-o", f"toffee_coverview_source_root={args.coverview_source_root.resolve()}"])
     command += pytest_arguments
     env = os.environ.copy()
     # Also support python -m toffee from an uninstalled source checkout.

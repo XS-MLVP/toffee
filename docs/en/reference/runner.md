@@ -20,6 +20,8 @@ The entry points are equivalent. Execution requires pytest; multiple workers als
 | `--keep-coverage-inputs` | Off | Retain per-process intermediate inputs and raw exports after successful aggregation |
 | `--export-coverage-json` | Off | Also save merged JSON when functional coverage exists |
 | `--native-coverage-tool PATH` | Unspecified | Select the Verilator coverage processor explicitly; otherwise prefer the build provenance path, then PATH |
+| `--no-coverview` | Off | Skip Coverview pages and keep the coverage summary and raw DAT |
+| `--coverview-source-root DIR` | pytest root directory | Directory from which Coverview may embed RTL source files |
 
 Test paths and options such as `-k`, `-m`, `-q`, and `--tb=short` pass through to pytest.
 `--collect-only` lists tests without creating a measurement directory; an existing `--output`
@@ -36,7 +38,8 @@ Paths below are relative to this run's `--output`. `manifest.json` records artif
 | Path | Creation conditions and contents |
 | --- | --- |
 | `manifest.json` | Run state, test verdict, artifacts, and completeness; failure details depend on the failing phase |
-| `coverage.html` | Aggregate report when functional or native coverage exists; the Verilator RTL summary reads the merged DAT directly |
+| `coverage.html` | Aggregate report with a link to Coverview when Verilator source details are available |
+| `coverview/*.html` | Offline Coverview details for each Verilator build with located points |
 | `functional-coverage.json` | Functional data exists and `--export-coverage-json` is enabled |
 | `native/<build-id>/coverage.dat` | Complete native counts merged by DUT build identity |
 | `_workers/` | Intermediate inputs; removed after successful commit by default, retained on request or aggregation failure |
@@ -45,8 +48,11 @@ The default does not export JSON per test. Explicit `write_json()` calls are una
 Native counts from different DUT builds never merge together; each build retains one final
 `coverage.dat`. Merging retains zero-hit points, toggles, and other native counts, and verifies
 that output counts equal the sum of inputs.
-The Runner no longer exports an intermediate `coverage.info`. To generate source details, pass the
-merged DAT to [`toffee-coverage-report --verilator-dat`](../guides/coverage.md). Existing LCOV files can still be imported separately.
+Open **View Verilator source coverage in Coverview** on `coverage.html` to inspect individual source lines.
+The summary and Coverview both read the merged DAT directly. Files outside the source root or missing
+at report time retain their recorded coverage counts. Pytest callers can set `toffee_coverview_source_root`
+in pytest configuration or with `-o`, and can disable the pages with `--toffee-no-coverview`.
+Use [`toffee-coverage-report --site --verilator-dat`](../guides/coverage.md) to render an existing DAT.
 
 <a id="uncertain-outcome"></a>
 

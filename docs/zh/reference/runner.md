@@ -20,6 +20,8 @@ python3 -m toffee run [Toffee 选项] [pytest 参数]
 | `--keep-coverage-inputs` | 关闭 | 成功汇总后保留各进程中间输入和原始导出 |
 | `--export-coverage-json` | 关闭 | 有功能覆盖数据时，额外保存最终合并的 JSON |
 | `--native-coverage-tool PATH` | 未指定 | 显式选择 Verilator 覆盖率处理器；否则优先使用构建 provenance 路径，再查 PATH |
+| `--no-coverview` | 关闭 | 跳过 Coverview 页面，保留覆盖率摘要和原始 DAT |
+| `--coverview-source-root DIR` | pytest 根目录 | 允许 Coverview 嵌入 RTL 源码的目录 |
 
 测试路径、`-k`、`-m`、`-q`、`--tb=short` 等参数传给 pytest。
 `--collect-only` 只列出测试，不创建测量目录；已存在的 `--output` 路径仍会被拒绝。
@@ -35,7 +37,8 @@ python3 -m toffee run [Toffee 选项] [pytest 参数]
 | 路径 | 生成条件与内容 |
 | --- | --- |
 | `manifest.json` | 记录运行状态、测试判定、产物与完整性；失败信息视失败阶段保留 |
-| `coverage.html` | 存在功能或原生覆盖数据时生成的汇总报告；Verilator RTL 摘要直接读取合并后的 DAT |
+| `coverage.html` | 汇总报告。有可定位的 Verilator 数据时链接 Coverview |
+| `coverview/*.html` | 每个有源码位置的 Verilator 构建对应的离线 Coverview 详情 |
 | `functional-coverage.json` | 有功能覆盖数据且启用 `--export-coverage-json` 时生成 |
 | `native/<build-id>/coverage.dat` | 按 DUT 构建身份合并的完整原生计数 |
 | `_workers/` | 中间输入；成功提交后默认回收，启用保留选项或汇总失败时保留可用文件 |
@@ -43,8 +46,11 @@ python3 -m toffee run [Toffee 选项] [pytest 参数]
 默认不逐例导出 JSON。测试里显式调用的 `write_json()` 不受这个默认值影响。
 不同 DUT 构建的原生计数不互相合并；同一构建最终保留一份 `coverage.dat`。
 合并保留零点、toggle 及其他原生计数，并核对输出计数等于输入之和。
-Runner 不再导出中间的 `coverage.info`。生成源码详情时，将合并后的 DAT 传给
-[`toffee-coverage-report --verilator-dat`](../guides/coverage.md)；已有 LCOV 文件仍可单独导入。
+在 `coverage.html` 中点击 **View Verilator source coverage in Coverview** 查看逐行详情。
+摘要和 Coverview 均直接读取合并后的 DAT。源码缺失或在指定根目录之外时，仍展示覆盖计数。
+直接调用 pytest 时，可通过配置或 `-o` 设置 `toffee_coverview_source_root`，也可用
+`--toffee-no-coverview` 关闭详情页。已有 DAT 可用
+[`toffee-coverage-report --site --verilator-dat`](../guides/coverage.md) 重新生成报告。
 
 <a id="uncertain-outcome"></a>
 

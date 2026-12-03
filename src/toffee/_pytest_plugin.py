@@ -20,8 +20,10 @@ from ._runner_artifacts import read_checked
 from ._coverage_capture import capture
 from ._verilator_coverage import NativeCollector, merge
 from .coverage import CoverGroup, CoverageDatabase
-from .coverage.rtl import from_verilator_dat
-from .coverage_report import build_unified_coverage_model, render_unified_coverage_html
+from .coverage.rtl import _coverview, from_verilator_dat
+from .coverage_report import (
+    _render_unified_coverage_html, _write_verilator_viewers, build_unified_coverage_model,
+)
 from .outcomes import case_status, phase_record
 
 
@@ -50,6 +52,8 @@ def pytest_addoption(parser):
     group.addoption("--toffee-keep-coverage-inputs", action="store_true")
     group.addoption("--toffee-export-coverage-json", action="store_true")
     group.addoption("--toffee-native-coverage-tool")
+    group.addoption("--toffee-no-coverview", action="store_true")
+    parser.addini("toffee_coverview_source_root", "Source root for Toffee's Coverview reports")
     # Set by the CLI so the final pytest configuration can be checked for
     # parallelism overrides coming from PYTEST_ADDOPTS or pytest.ini.
     group.addoption(
@@ -232,6 +236,7 @@ class _ExecutionCoverage:
         self.distributed = bool(self.worker or getattr(config.option, "numprocesses", 0))
         self.keep = config.getoption("toffee_keep_coverage_inputs")
         self.export_json = config.getoption("toffee_export_coverage_json")
+        self.coverview_enabled = not config.getoption("toffee_no_coverview")
         self.receipts: dict[str, Any] = {}
         self.started: set[str] = set()
         self.errors: list[str] = []
@@ -413,7 +418,8 @@ class _ExecutionCoverage:
                 native.setdefault(row["build"]["build_id"], []).append(row)
             worker_metadata.append(dict(worker=worker, receipt_sha256=identity["sha256"],
                 native_inputs=receipt["native_inputs"]))
-        artifacts, rtl_coverage = [], []
+        artifacts, rtl_coverage, native_datasets = [], [], []
+        native_names = Counter(rows[0]["build"]["name"] for rows in native.values())
         for key, rows in sorted(native.items()):
             build, points = rows[0]["build"], rows[0]["points"]
             if any(row["build"] != build or row["points"] != points for row in rows):
@@ -422,15 +428,35 @@ class _ExecutionCoverage:
             merge([Path(row["artifact"]["path"]) for row in rows], target, build, points)
             artifacts.append(dict(kind="native", build=build,
                 input_files=sum(row["input_files"] for row in rows), **fingerprint(target)))
-            rtl_coverage.append(from_verilator_dat(target, name=build["name"]))
+            name = build["name"]
+            if native_names[name] > 1:
+                name = f"{name} ({key})"
+            rtl_coverage.append(from_verilator_dat(target, name=name))
+            native_datasets.append((name, target))
         functional = database.report() if database.groups else None
         if self.export_json and functional:
             artifacts.append(dict(kind="functional", **write(self.root / "functional-coverage.json", functional)))
         if functional or rtl_coverage:
             report = self.root / "coverage.html"
+            coverview_section = ""
+            coverview_pages = []
+            if native_datasets and self.coverview_enabled:
+                project_root = self.config.rootpath
+                source_root, maps = _coverview.source_directories(
+                    project_root / self.config.getini("toffee_coverview_source_root"), (),
+                )
+                directory = self.root / "coverview"
+                coverview_section, coverview_pages = _write_verilator_viewers(
+                    directory,
+                    ((name, _coverview.from_dat(path, name=name, root=source_root, maps=maps, site=directory))
+                     for name, path in native_datasets),
+                    back_href="../coverage.html#coverview",
+                )
+                artifacts.extend(dict(kind="coverview", **fingerprint(page)) for page in coverview_pages)
             model = build_unified_coverage_model(functional=functional, line_coverage=(), rtl_coverage=rtl_coverage,
                 title=f"Toffee coverage (test exit status {int(session.exitstatus)})")
-            render_unified_coverage_html(model, report)
+            _render_unified_coverage_html(model, report, coverview_section=coverview_section,
+                                          has_coverview=bool(coverview_pages))
             artifacts.append(dict(kind="html", **fingerprint(report)))
         counts = Counter(case_status(phases) for phases in self.reports.values())
         if self.collection is None or set(self.reports) != set(self.collection):
@@ -446,7 +472,7 @@ class _ExecutionCoverage:
         manifest = dict(format="xreactor-execution", version=1, state="committed",
             finished_at=datetime.now(timezone.utc).isoformat(), pytest_exitstatus=int(session.exitstatus),
             tests=dict(counts), uncertain=uncertain, workers=worker_metadata, coverage_complete=True,
-            functional_groups=len(database.groups), artifacts=artifacts,
+            functional_groups=len(database.groups), artifacts=artifacts, coverview_enabled=self.coverview_enabled,
             keep_coverage_inputs=self.keep, cleanup_complete=False)
         write(self.root / "manifest.json", manifest)
         # Commit precedes cleanup. The final manifest never requires consumed

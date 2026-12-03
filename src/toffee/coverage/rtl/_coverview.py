@@ -35,13 +35,13 @@ class CoverviewReport:
     first_miss: str | None
 
 
-def viewer_template() -> str:
+def viewer_template(*, back_href: str = '../index.html') -> str:
     template = (_VENDOR / 'index.html').read_text(encoding='utf-8')
     license_text = escape((_VENDOR / 'LICENSE').read_text(encoding='utf-8'))
     notices = escape((_VENDOR / 'THIRD-PARTY-NOTICES.txt').read_text(encoding='utf-8'))
     footer = (
         '<aside aria-label="About this report" style="margin:1rem;font:14px/1.5 system-ui,sans-serif">'
-        '<a href="../index.html">← Back to Toffee RTL coverage</a><p>'
+        f'<a href="{escape(back_href, quote=True)}">← Back to Toffee RTL coverage</a><p>'
         f'<a href="https://github.com/antmicro/coverview/tree/{_UPSTREAM}">Coverview by Antmicro</a> '
         '(Apache-2.0). Toffee modified this HTML to embed this run’s data and add this notice.</p>'
         '<details><summary>Coverview license and third-party notices</summary>'

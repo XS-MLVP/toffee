@@ -230,7 +230,7 @@ def test_break_renderer():
     import toffee._pytest_plugin as plugin
     def broken(*args, **kwargs):
         raise OSError('injected publication failure')
-    plugin.render_unified_coverage_html = broken
+    plugin._render_unified_coverage_html = broken
 '''
     output, _ = run_cli(tmp_path, text, expected=1)
     manifest = json.loads((output / 'manifest.json').read_text())

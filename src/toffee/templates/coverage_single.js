@@ -177,7 +177,7 @@
   let previous;
   function route(focus) {
     const hash = location.hash.slice(1);
-    let view = hash === 'functional' ? 'functional' : ['line', 'rtl-summary', 'lcov'].includes(hash) ? 'line' : 'overview';
+    let view = hash === 'functional' ? 'functional' : ['line', 'rtl-summary', 'coverview', 'lcov'].includes(hash) ? 'line' : 'overview';
     const match = /^(group-(\d+))(?:\/(points|crosses)\/(\d+))?$/.exec(hash);
     if (match) {
       groups ??= JSON.parse(byId('coverage-data').textContent).functional?.groups || [];

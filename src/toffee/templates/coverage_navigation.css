@@ -30,7 +30,7 @@
 .table-scroll { overflow: auto; max-width: 100%; border: var(--ink-border); margin-bottom: 16px; }
 .bin-evidence { margin: 0; }
 [hidden] { display: none !important; }
-.report-view, #rtl-summary, #lcov, main h1 { scroll-margin-top: 72px; }
+.report-view, #rtl-summary, #coverview, #lcov, main h1 { scroll-margin-top: 72px; }
 :focus-visible { outline: 3px solid #5744c6; outline-offset: 3px; }
 @media (max-width: 660px) { .coverage-overview .grid { grid-template-columns: 1fr; } }
 @media print { .coverage-overview .card, .action.primary { box-shadow: none; } }

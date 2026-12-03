@@ -1,10 +1,15 @@
 """Exercise native lifetime and unfiltered merge through a real coverage tool."""
 from __future__ import annotations
 
+from base64 import b64decode
+from hashlib import sha256
+from io import BytesIO
 import json
 from pathlib import Path
+import re
 import shutil
 import sys
+from zipfile import ZipFile
 
 import pytest
 
@@ -64,13 +69,51 @@ def test_native_serial_parallel_counts_zero_points_and_cleanup(tmp_path):
         assert sorted(measurement.values()) == [0, 280, 820]
         assert not (output / "_workers").exists()
         assert not list(output.glob("native/*/coverage.info"))
-        assert {row["kind"] for row in manifest["artifacts"]} == {"native", "html"}
+        assert {row["kind"] for row in manifest["artifacts"]} == {"native", "html", "coverview"}
+        assert manifest["coverview_enabled"]
         text = (output / "coverage.html").read_text()
         assert "50.0% · 1 / 2 source lines" in text
         assert "<td>branch</td><td>branch point</td><td>0 / 1</td>" in text
         assert "<td>toggle</td><td>toggle point</td><td>1 / 1</td>" in text
+        viewer, = (output / "coverview").glob("*.html")
+        artifact, = [row for row in manifest["artifacts"] if row["kind"] == "coverview"]
+        assert Path(artifact["path"]) == viewer and artifact["sha256"] == sha256(viewer.read_bytes()).hexdigest()
+        assert 'href="#coverview"' in text
+        assert f'href="coverview/{viewer.name}#/test_user.sv?L=3"' in text
+        assert 'LCOV line coverage' not in text
+        page = viewer.read_text()
+        assert 'href="../coverage.html#coverview"' in page
+        archive = re.search(r'let embeddedZipArchive = "([^"]+)";', page)[1]
+        with ZipFile(BytesIO(b64decode(archive))) as bundle:
+            assert b"SF:test_user.sv\nDA:1,820\nDA:3,0\n" in bundle.read("line.info")
+            assert b"### FILE: test_user.sv\nmodule DUT;" in bundle.read("sources.txt")
         measurements.append(measurement)
     assert measurements[0] == measurements[1]
+
+
+def test_coverview_source_root_and_summary_only_options(tmp_path):
+    source = tmp_path / "rtl" / "dut.sv"
+    source.parent.mkdir()
+    source.write_text("module DUT;\nwire toggle;\nendmodule\n")
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    native = NATIVE.replace("str(Path(__file__).with_suffix('.sv'))", repr(str(source)))
+    native = native.replace("range(1, 41)", "range(1, 3)")
+
+    default, _ = run_cli(tests, native, options=("--native-coverage-tool", TOOL))
+    assert "0 of 1 files with source text" in (default / "coverage.html").read_text()
+    configured, _ = run_cli(tests, native, output_name="configured",
+                            options=("--native-coverage-tool", TOOL, "--coverview-source-root", str(tmp_path)))
+    assert "1 of 1 files with source text" in (configured / "coverage.html").read_text()
+    assert "#/rtl%2Fdut.sv?L=3" in (configured / "coverage.html").read_text()
+
+    disabled, _ = run_cli(tests, native, output_name="disabled",
+                          options=("--native-coverage-tool", TOOL, "--no-coverview"))
+    assert "1 / 2 source lines" in (disabled / "coverage.html").read_text()
+    assert not (disabled / "coverview").exists()
+    manifest = json.loads((disabled / "manifest.json").read_text())
+    assert manifest["state"] == "committed" and manifest["coverview_enabled"] is False
+    assert {row["kind"] for row in manifest["artifacts"]} == {"native", "html"}
 
 
 def test_debug_retains_raw_native_inputs(tmp_path):

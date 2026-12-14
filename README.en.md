@@ -95,6 +95,8 @@ exists. Replace the example path with your project's test directory. See the
 
 ## Documentation
 
+For coding assistants, `toffee skill` prints the directory of the bundled [Toffee Skill](https://github.com/XS-MLVP/toffee/blob/main/src/toffee/skills/toffee/SKILL.md). Load that directory or copy the entire `toffee/` folder to your assistant's skills directory. The Chinese `references/` are available offline. Reload the skill after switching versions.
+
 - [Tutorials](https://github.com/XS-MLVP/toffee/blob/main/docs/en/getting-started/index.md): from one assertion to a complete environment.
 - [How-to guides](https://github.com/XS-MLVP/toffee/blob/main/docs/en/guides/index.md): connect DUTs, organize components, collect coverage, and run regressions.
 - [Reference](https://github.com/XS-MLVP/toffee/blob/main/docs/en/reference/index.md): APIs, CLI options, and behavioral limits.

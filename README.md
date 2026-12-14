@@ -85,6 +85,8 @@ toffee run examples/getting_started --workers 4
 
 ## 文档
 
+给编程助手使用：`toffee skill` 输出本版本的 [Toffee Skill](https://github.com/XS-MLVP/toffee/blob/main/src/toffee/skills/toffee/SKILL.md) 目录。让助手加载该目录，或将整个 `toffee/` 目录复制到助手的技能目录。随附的 `references/` 可离线按需读取，切换版本后重新加载。
+
 - [入门教程](https://github.com/XS-MLVP/toffee/blob/main/docs/zh/getting-started/index.md)：从一条断言到完整的验证环境。
 - [操作指南](https://github.com/XS-MLVP/toffee/blob/main/docs/zh/guides/index.md)：接入 DUT、组织组件、采集覆盖率和运行回归。
 - [接口参考](https://github.com/XS-MLVP/toffee/blob/main/docs/zh/reference/index.md)：API、命令行参数和行为限制。

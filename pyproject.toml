@@ -45,7 +45,8 @@ toffee-coverage-report = "toffee.coverage_report:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-toffee = ["templates/*.html", "templates/*.css", "templates/*.js", "_vendor/coverview/*", "py.typed"]
+toffee = ["templates/*.html", "templates/*.css", "templates/*.js", "_vendor/coverview/*", "py.typed",
+          "skills/toffee/SKILL.md", "skills/toffee/references/*.md"]
 
 [tool.setuptools_scm]
 fallback_version = "2.0.0.dev0"

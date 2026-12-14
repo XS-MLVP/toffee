@@ -119,7 +119,7 @@ appears in the point's `unknown` statistics.
 ## Bind signals for Execution to manage
 
 ```python
-from toffee import Execution, RisingEdge
+from toffee import Bin, CoverageDatabase, CoverGroupDef, CoverPointDef, Execution, RisingEdge
 
 states = CoverGroupDef("states", (
     CoverPointDef("state", {

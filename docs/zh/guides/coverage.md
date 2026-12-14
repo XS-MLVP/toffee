@@ -111,7 +111,7 @@ Bin.illegal(Bin.range(12, 15))
 ## 绑定信号，由 Execution 管理
 
 ```python
-from toffee import Execution, RisingEdge
+from toffee import Bin, CoverageDatabase, CoverGroupDef, CoverPointDef, Execution, RisingEdge
 
 states = CoverGroupDef("states", (
     CoverPointDef("state", {

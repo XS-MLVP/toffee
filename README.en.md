@@ -95,7 +95,12 @@ exists. Replace the example path with your project's test directory. See the
 
 ## Documentation
 
-- [Toffee Skill](https://github.com/XS-MLVP/toffee/blob/main/skills/toffee/SKILL.md): load `skills/toffee/` from this repository in your coding assistant for a task-based guide to the existing documentation and examples (in Chinese).
+Load the [Toffee Skill](https://github.com/XS-MLVP/toffee/blob/main/skills/toffee/SKILL.md) directory (`skills/toffee/`) in your coding assistant for offline access to this version's guides and examples. After installing with pip, locate the directory in your test environment:
+
+```bash
+python3 -c 'from importlib.resources import files; print(files("toffee") / "skills" / "toffee")'
+```
+
 - [Tutorials](https://github.com/XS-MLVP/toffee/blob/main/docs/en/getting-started/index.md): from one assertion to a complete environment.
 - [How-to guides](https://github.com/XS-MLVP/toffee/blob/main/docs/en/guides/index.md): connect DUTs, organize components, collect coverage, and run regressions.
 - [Reference](https://github.com/XS-MLVP/toffee/blob/main/docs/en/reference/index.md): APIs, CLI options, and behavioral limits.

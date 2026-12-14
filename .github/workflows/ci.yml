@@ -167,6 +167,10 @@ jobs:
           "$RUNNER_TEMP/wheel-test/bin/python" -m pip install --no-index --find-links=native-wheel dist/*.whl
           "$RUNNER_TEMP/wheel-test/bin/python" -m pip check
           "$RUNNER_TEMP/wheel-test/bin/python" -I -c 'from importlib.metadata import version; from importlib.resources import files; import toffee; assert files("toffee").joinpath("templates/unified_coverage.html").is_file(); print(version("uc-toffee"), toffee.__file__)'
+          root=$("$RUNNER_TEMP/wheel-test/bin/python" -I -c 'from importlib.resources import files; print(files("toffee"))')
+          for file in skills/toffee/SKILL.md docs/{zh,en}/guides/runner.md examples/triggers/combinational.py; do
+            cmp "$file" "$root/$file"
+          done
       - name: Record exact tested build provenance
         env:
           EXPECTED_VERSION: ${{ inputs.expected-version }}

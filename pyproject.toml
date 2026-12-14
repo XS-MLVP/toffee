@@ -41,11 +41,21 @@ Tracker = "https://github.com/XS-MLVP/toffee/issues"
 toffee = "toffee.cli:main"
 toffee-coverage-report = "toffee.coverage_report:main"
 
-[tool.setuptools.packages.find]
-where = ["src"]
+[tool.setuptools]
+include-package-data = false
+
+# Keep the same relative links between the skill, guides and examples in a wheel.
+[tool.setuptools.package-dir]
+toffee = "src/toffee"
+"toffee.skills" = "skills"
+"toffee.docs" = "docs"
+"toffee.examples" = "examples"
 
 [tool.setuptools.package-data]
 toffee = ["templates/*.html", "templates/*.css", "templates/*.js", "_vendor/coverview/*", "py.typed"]
+"toffee.skills" = ["toffee/SKILL.md"]
+"toffee.docs" = ["**/*.md"]
+"toffee.examples" = ["**/*.md", "**/*.sv", "**/*.cpp", "**/*.sh", "**/verification_plan.json"]
 
 [tool.setuptools_scm]
 fallback_version = "2.0.0.dev0"

@@ -57,13 +57,15 @@ toffee run tests/ --workers 8 --output output/export-001 --export-coverage-json
 
 ```python
 import pytest
+from toffee import Bin, CoverGroupDef, CoverPointDef
 
 
 @pytest.mark.toffee_functional_coverage(False)
 def test_coverage_definition():
+    definition = CoverGroupDef("control", (CoverPointDef("state", {"idle": Bin.values(0)}),))
     helper = definition.instantiate("helper", capture=False)
     helper.sample({"state": 0})
-    # 对这个局部覆盖组做断言。
+    assert helper.report()["points"][0]["counts"]["idle"] == 1
 ```
 
 标记对该测试的 fixture 初始化、测试执行和清理都生效，共享组也会暂停。暂停保留已完成的
@@ -102,7 +104,7 @@ Runner 不接管仿真时钟，也不关闭 Backend；沿用项目 fixture 的�
 | 现象 | 下一步 |
 | --- | --- |
 | 提示输出目录已存在 | 为新一轮选择另一个目录，不覆盖上一轮证据 |
-| manifest 为 `committed`，但有测试 FAIL | 根据断言或 Scoreboard 诊断修复测试；可用报告辅助定位场景 |
+| manifest 为 `committed`，但有测试 FAIL | 保留首错，对照规格、激励和采样相位核实断言或 Scoreboard 差异。只修复已证实的测试问题；DUT 违约应保留失败 |
 | manifest 为 `incomplete` | 阅读 `errors` 和 worker 日志，检查崩溃、收集不完整或覆盖模型不兼容；保留现有输入 |
 | 有 `cleanup_error` | 检查目录权限和文件占用；已经提交的最终产物仍有效 |
 | 测试通过但没有 `coverage.html` | 检查是否实际创建并采样了覆盖组，或是否成功发现原生 DUT |

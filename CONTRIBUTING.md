@@ -51,6 +51,8 @@ Toffee 负责 Python API、仿真调度、验证组件和报告。
 和 `mkdocs build --strict`。
 新增可运行示例时还要实际执行；已有覆盖模型片段由文档测试校验。
 
+`src/toffee/skills/toffee/SKILL.md` 按任务导航。离线参考页由 `scripts/sync_skill.py` 从中文指南的具名章节和可运行示例提取；修改来源后执行 `python3 scripts/sync_skill.py` 并检查差异。`python3 scripts/sync_skill.py --check` 只核对，不写文件。
+
 ## Wiki 自动同步
 
 Wiki 的内容来自 `main` 的 `docs/zh/` 和 `docs/en/`，导航来自 `mkdocs.yml`。

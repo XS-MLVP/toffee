@@ -60,13 +60,15 @@ Pause automatic functional sampling for a test and its fixtures with:
 
 ```python
 import pytest
+from toffee import Bin, CoverGroupDef, CoverPointDef
 
 
 @pytest.mark.toffee_functional_coverage(False)
 def test_coverage_definition():
+    definition = CoverGroupDef("control", (CoverPointDef("state", {"idle": Bin.values(0)}),))
     helper = definition.instantiate("helper", capture=False)
     helper.sample({"state": 0})
-    # 对这个局部覆盖组做断言。
+    assert helper.report()["points"][0]["counts"]["idle"] == 1
 ```
 
 The marker covers fixture setup, the test body, and teardown, including shared groups. Pausing
@@ -108,7 +110,7 @@ Start with pytest's errors, then inspect this run's `manifest.json`.
 | Symptom | Next step |
 | --- | --- |
 | Output directory already exists | Choose a new directory; preserve the earlier evidence |
-| Manifest is `committed`, but tests FAIL | Follow assertion or Scoreboard diagnostics; use coverage to locate scenarios |
+| Manifest is `committed`, but tests FAIL | Preserve the first failure. Check the assertion or Scoreboard difference against the spec, stimulus and sample phase. Fix confirmed test errors; keep DUT violations failing. |
 | Manifest is `incomplete` | Read `errors` and worker logs; check crashes, incomplete collection, or incompatible models; preserve inputs |
 | `cleanup_error` exists | Check permissions and open files; committed final artifacts remain valid |
 | Tests pass without `coverage.html` | Check that groups were created and sampled, or that native DUT discovery succeeded |

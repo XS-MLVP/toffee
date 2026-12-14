@@ -101,15 +101,16 @@ SimTimeout measures simulation cycles; WallTimeout measures seconds. Both return
 from toffee import AnyOf, RisingEdge, SimTimeout, Value, XEventKind
 
 event = await AnyOf(
-    Value(dut.result, wanted, sample=RisingEdge(clock)),
+    Value(dut.ready, 1, sample=RisingEdge(clock)),
     SimTimeout(100, clock=clock),
 )
 if event.kind is XEventKind.TIMEOUT:
-    raise TimeoutError("result was not observed within 100 cycles")
-assert event.value == wanted
+    raise TimeoutError("ready was not observed within 100 cycles")
+assert event.value == 1
 ```
 
-Provide clocks, signals, expectations, and budgets from the test. By the time a combined wait resumes,
+Wait only for readiness as specified by the protocol. Compare results on the first required valid event;
+do not wait for the result to equal the expected value before sampling. By the time a combined wait resumes,
 simulation may have advanced. Use event values or synchronous capture snapshots instead of rereading live signals.
 An outer `asyncio.timeout(seconds)` can bound the entire test's wall time.
 

@@ -104,15 +104,15 @@ await ValueChange(dut.response, sample=RisingEdge(dut.clock))
 from toffee import AnyOf, RisingEdge, SimTimeout, Value, XEventKind
 
 event = await AnyOf(
-    Value(dut.result, wanted, sample=RisingEdge(clock)),
+    Value(dut.ready, 1, sample=RisingEdge(clock)),
     SimTimeout(100, clock=clock),
 )
 if event.kind is XEventKind.TIMEOUT:
-    raise TimeoutError("result was not observed within 100 cycles")
-assert event.value == wanted
+    raise TimeoutError("ready was not observed within 100 cycles")
+assert event.value == 1
 ```
 
-这里的 clock、信号、期望值和预算由测试提供。组合等待返回时仿真可能已经继续推进，
+这里仅等待协议允许等待的就绪条件，不能等待结果等于预期值再采样。应在协议指定的首个有效事件比较结果。组合等待返回时仿真可能已经继续推进，
 检查命中时的数据应使用事件值或订阅的 `capture` 快照，而不是重读 live signal。
 使用 `asyncio.timeout(seconds)` 可以另外约束整个测试的墙钟时间。
 

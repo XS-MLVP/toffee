@@ -27,7 +27,6 @@ def _pytest_information_mode(arguments: list[str]) -> bool:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="toffee")
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("skill", help="print the directory of the bundled offline Toffee agent skill")
     run = commands.add_parser("run", help="run tests and collect coverage automatically")
     run.add_argument("--workers", "-j", type=int, default=1)
     run.add_argument("--output", type=Path)
@@ -47,12 +46,6 @@ def main(argv: list[str] | None = None) -> int:
     if args.command != "run":
         if forwarded:
             parser.error(f"unrecognized arguments: {' '.join(forwarded)}")
-        if args.command == "skill":
-            directory = Path(__file__).resolve().parent / "skills" / "toffee"
-            if not (directory / "SKILL.md").is_file():
-                parser.error("Toffee skill missing from this installation; reinstall uc-toffee")
-            print(directory)
-            return 0
         if args.command == "init":
             from .project import init_project
 

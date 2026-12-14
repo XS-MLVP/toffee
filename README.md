@@ -85,7 +85,12 @@ toffee run examples/getting_started --workers 4
 
 ## 文档
 
-- [Toffee Skill](https://github.com/XS-MLVP/toffee/blob/main/skills/toffee/SKILL.md)：让编程助手加载仓库中的 `skills/toffee/`，按验证任务查阅现有指南和示例。
+让编程助手加载 [Toffee Skill](https://github.com/XS-MLVP/toffee/blob/main/skills/toffee/SKILL.md) 所在的 `skills/toffee/` 目录，即可按任务离线查阅本版本的指南和示例。用 pip 安装后，在测试环境中运行以下命令定位该目录：
+
+```bash
+python3 -c 'from importlib.resources import files; print(files("toffee") / "skills" / "toffee")'
+```
+
 - [入门教程](https://github.com/XS-MLVP/toffee/blob/main/docs/zh/getting-started/index.md)：从一条断言到完整的验证环境。
 - [操作指南](https://github.com/XS-MLVP/toffee/blob/main/docs/zh/guides/index.md)：接入 DUT、组织组件、采集覆盖率和运行回归。
 - [接口参考](https://github.com/XS-MLVP/toffee/blob/main/docs/zh/reference/index.md)：API、命令行参数和行为限制。

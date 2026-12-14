@@ -45,7 +45,7 @@ async def test_equal(native_dut, x, y):
 
 ## 按任务查阅原文
 
-优先查阅与测试环境版本一致的指南和示例。下表链接相对仓库内的 `skills/toffee/`；若单独复制了本文件，可去掉 `../../`，在 [Toffee 仓库](https://github.com/XS-MLVP/toffee) 的对应版本下打开同一路径。
+下表链接相对 `skills/toffee/`，在源码和 pip 安装目录中都可离线读取。若单独复制了本文件，先在测试环境用 `from importlib.resources import files` 获取 `files("toffee")`，以它为根目录读取去掉 `../../` 的路径。若安装版本没有这些文件，查阅 [Toffee 仓库](https://github.com/XS-MLVP/toffee) 对应版本的同名文件。
 
 | 要做的事或遇到的问题 | 先读 | 关键判断 |
 |---|---|---|

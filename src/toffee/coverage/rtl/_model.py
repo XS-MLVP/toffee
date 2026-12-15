@@ -64,6 +64,10 @@ def validate_datasets(datasets: Any, kinds: Iterable[str]) -> list[dict[str, Any
             if not isinstance(row.get(key), str) or not row[key].strip():
                 raise ValueError(f"missing RTL coverage dataset field: {key}")
         metrics = json_object(row.get("metrics"), "RTL coverage metrics")
+        for label, counts in json_object(row.get('native_summary', {}), 'native summary').items():
+            counts = json_object(counts, 'native point counts')
+            if not label or metric(counts.get('covered'), counts.get('total'), label)['status'] != 'measured':
+                raise ValueError('invalid native coverage summary')
         if metrics.keys() != expected:
             raise ValueError("invalid RTL coverage metric set")
         for kind, value in metrics.items():

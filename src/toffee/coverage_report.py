@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
-from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -12,10 +11,14 @@ import re
 import shutil
 import tempfile
 from typing import Any, Iterable, Mapping, Sequence
+from urllib.parse import quote
 
 from .coverage import CoverageDatabase
 from .coverage import rtl as rtl_data
 from .coverage import _report_navigation as navigation
+from .coverage._report_cases import Trace, cases_from_metadata
+from .coverage._report_navigation import slug as _site_slug
+from .coverage._verification import read_plan
 from .coverage.rtl import _coverview
 
 
@@ -229,14 +232,28 @@ def _summarize_lcov(source: Path, files: Mapping[str, Mapping[str, Any]], *, nam
 
 
 def load_functional_coverage(paths: Sequence[str | Path]) -> dict[str, Any] | None:
-    """Load and merge one or more Toffee functional-coverage databases."""
+    """Load one runner export or merge raw coverage shards from one execution."""
 
     if not paths:
         return None
-    database = CoverageDatabase.read_json(paths[0])
-    for path in paths[1:]:
-        database.merge(CoverageDatabase.read_json(path))
-    return database.report()
+    database = None
+    cases = []
+    for path in paths:
+        source = json.loads(Path(path).read_text(encoding='utf-8'))
+        loaded = CoverageDatabase.from_dict(source)
+        # The runner exports final verdicts after combining all of its workers.
+        # Per-group run IDs identify sampling origins, not pytest executions.
+        if 'test_cases' in source and len(paths) > 1:
+            raise ValueError('a runner export represents one execution; use it as the only --functional input')
+        if database is None:
+            database = loaded
+        else:
+            database.merge(loaded)
+        cases.extend(source['test_cases'] if 'test_cases' in source else cases_from_metadata(source))
+    result = database.report()
+    if cases:
+        result['test_cases'] = cases
+    return result
 
 
 def build_unified_coverage_model(
@@ -244,14 +261,21 @@ def build_unified_coverage_model(
     functional: Mapping[str, Any] | None,
     line_coverage: Sequence[Mapping[str, Any]],
     rtl_coverage: Sequence[Mapping[str, Any]] = (),
+    test_cases: Sequence[Mapping[str, Any]] | None = None,
     native_reports: Mapping[str, str] | None = None,
     native_viewers: Mapping[str, str] | None = None,
-    title: str = "Unified Coverage Report",
+    title: str = "Toffee Verification Report",
+    verification_plan: Mapping[str, Any] | None = None,
     generated_at: str | None = None,
 ) -> dict[str, Any]:
     """Build the stable, renderer-independent unified report model."""
 
     links = navigation.native_links(native_reports, native_viewers)
+    data = dict(functional) if functional is not None else None
+    if data:
+        embedded = data.pop('test_cases', None)
+        if test_cases is None:
+            test_cases = embedded if embedded is not None else cases_from_metadata(data)
     return {
         "format": "xreactor-unified-coverage",
         "version": REPORT_SCHEMA_VERSION,
@@ -259,7 +283,9 @@ def build_unified_coverage_model(
         "generated_at": generated_at or datetime.now(timezone.utc).isoformat(),
         # These metrics deliberately remain independent; averaging them hides
         # holes and has no verification-methodology meaning.
-        "functional": None if functional is None else dict(functional),
+        "functional": data,
+        **({'test_cases': list(test_cases)} if test_cases else {}),
+        **({'verification_plan': verification_plan} if verification_plan else {}),
         "line_coverage": [dict(item) for item in line_coverage],
         **({"rtl_coverage": [dict(item) for item in rtl_coverage]} if rtl_coverage else {}),
         **({"native_links": links} if links else {}),
@@ -283,6 +309,7 @@ def _render_unified_coverage_html(
     template: str | Path | None = None,
     coverview_section: str = "",
     has_coverview: bool = False,
+    trace: Trace | None = None,
 ) -> Path:
     template_path = (
         Path(__file__).with_name("templates") / "unified_coverage.html"
@@ -297,10 +324,12 @@ def _render_unified_coverage_html(
         if _same_file(destination, protected):
             raise ValueError("report output cannot replace a report template or vendored resource")
     document = template_path.read_text(encoding="utf-8")
-    title = str(model.get("title", "Unified Coverage Report"))
-    payload = navigation.script_json(model)
+    title = str(model.get("title", "Toffee Verification Report"))
     templates = Path(__file__).with_name("templates")
     functional = model.get("functional")
+    trace = trace or Trace(functional, model.get('test_cases', ()))
+    queue, gaps = trace.issues(False)
+    payload = navigation.script_json(dict(model, verification=trace.snapshot, evidence=trace.detail_evidence()))
     rtl = model.get("rtl_coverage", ())
     line = model.get("line_coverage", ())
     links = model.get("native_links", {})
@@ -315,11 +344,15 @@ def _render_unified_coverage_html(
                                     + coverview_section + _rtl_summary(rtl)),
                     "LCOV_SUMMARY": _single_lcov(line),
                     "OVERVIEW": navigation.overview(functional, line, rtl, links, site=False,
-                                                    has_coverview=has_coverview),
+                                                    results=trace.results(False), point_summary=trace.point_summary(False),
+                                                    has_coverview=has_coverview) + queue + trace.points(False, preview=True),
+                    'HEADER': navigation.header(), 'GAPS': gaps, 'MATRIX': trace.matrix(False),
+                    'PLAN': trace.plan(model.get('verification_plan'), False),
+                    "CASES": trace.directory(False), "POINTS": trace.points(False),
                     "FUNCTIONAL_INDEX": navigation.group_directory(functional, group_ids.__getitem__),
                     "SITE_CSS": (templates / "coverage_site.css").read_text(encoding="utf-8"),
                     "NAV_CSS": (templates / "coverage_navigation.css").read_text(encoding="utf-8"),
-                    "INTERACTION": (templates / "coverage_interaction.js").read_text(encoding="utf-8"),
+                    "INTERACTION": _interaction_script(),
                     "SINGLE_SCRIPT": (templates / "coverage_single.js").read_text(encoding="utf-8")}
     document = re.sub(r"@@(" + "|".join(replacements) + r")@@",
                       lambda match: replacements[match[1]], document)
@@ -336,14 +369,16 @@ def generate_unified_coverage_report(
     native_reports: Mapping[str, str] | None = None,
     native_viewers: Mapping[str, str] | None = None,
     output: str | Path,
-    title: str = "Unified Coverage Report",
+    title: str = "Toffee Verification Report",
+    verification_plan: str | Path | None = None,
     template: str | Path | None = None,
 ) -> Path:
     """Load coverage artifacts and generate one self-contained HTML report."""
 
     _validate_file_output(
         output,
-        inputs=(*functional_paths, *(path for _, path in line_coverage)),
+        inputs=(*functional_paths, *(path for _, path in line_coverage),
+                *((verification_plan,) if verification_plan else ())),
         template=template,
     )
     functional = load_functional_coverage(functional_paths)
@@ -356,14 +391,15 @@ def generate_unified_coverage_report(
         rtl_coverage=rtl_coverage,
         native_reports=native_reports,
         native_viewers=native_viewers,
+        verification_plan=read_plan(verification_plan),
         title=title,
     )
     return render_unified_coverage_html(model, output, template=template)
 
 
-def _site_slug(value: str) -> str:
-    readable = re.sub(r"[^A-Za-z0-9_.-]+", "-", value).strip("-.") or "item"
-    return f"{readable[:48]}-{sha256(value.encode('utf-8')).hexdigest()[:8]}"
+def _interaction_script():
+    return '\n'.join((_TEMPLATE_DIR / name).read_text(encoding='utf-8')
+                     for name in ('coverage_interaction.js', 'coverage_matrix.js'))
 
 
 def _valid_site_marker(directory: Path) -> bool:
@@ -417,16 +453,12 @@ def _commit_site(staging: Path, directory: Path) -> None:
 
 def _site_page(title: str, body: str, *, root_prefix: str, section: str) -> str:
     escaped = _escape_html(title)
-    links = "".join(f'<a href="{root_prefix}{path}"' + (' aria-current="page"' if key == section else '')
-                    + f'>{label}</a>' for key, path, label in (
-                        ("overview", "index.html", "Overview"), ("functional", "functional/index.html", "Functional"),
-                        ("rtl", "line/index.html", "RTL &amp; line")))
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{escaped}</title><link rel="stylesheet" href="{root_prefix}assets/site.css">
 <script defer src="{root_prefix}assets/interaction.js"></script>
-</head><body data-coverage-page-size="{navigation.PAGE_SIZE}"><header><nav aria-label="Coverage sections">{links}</nav></header>
+</head><body data-coverage-page-size="{navigation.PAGE_SIZE}">{navigation.header(section, root_prefix)}
 <main><h1>{escaped}</h1>{body}</main></body></html>\n"""
 
 
@@ -539,8 +571,11 @@ def _functional_item_page(
     definition: Mapping[str, Any],
     *,
     kind: str,
-    origins: Mapping[str, Any] | None = None,
+    trace: Trace,
+    group_index: int,
 ) -> str:
+    key = (group_index, 'points' if kind == 'point' else 'crosses', item['name'])
+    origins = trace.groups[group_index].get('origins', {})
     description = definition.get("description", "")
     parts = [
         '<p><a href="../index.html">← Back to covergroup</a></p>',
@@ -551,10 +586,13 @@ def _functional_item_page(
         ),
         '<div class="grid">',
         _metric("Coverage", f"{item['coverage']:.2f}%", f"goal {item['goal']:.2f}%", item["coverage"]),
+        _metric('Passing-only coverage', '—' if trace.analysis[key].passing is None else f'{trace.analysis[key].passing:.2f}%',
+                trace.analysis[key].status, trace.analysis[key].passing),
         _metric("Samples", str(item["samples"]), f"gated {item['gated']}"),
         _metric("Diagnostics", str(item["unmatched"]),
                 f"unmatched · ignored {item['ignored']} · unknown {item.get('unknown', 0)}"),
         "</div>",
+        trace.contributors(key),
     ]
     def bin_filter(row):
         _, category, hits, threshold, _, _ = row
@@ -582,18 +620,24 @@ def _functional_item_page(
             "bad" if bin_kind == "illegal" and count else "muted")
         evidence = []
         for origin_id, record in item.get("provenance", {}).get(identity, {}).items():
-            origin = (origins or {}).get(origin_id, {})
+            origin = origins.get(origin_id, {})
             evidence.append(json.dumps({"run": origin.get("run_id", origin_id),
                                         "metadata": origin.get("metadata", {}), **record}, ensure_ascii=False))
         proof = (f'<details class="bin-evidence"><summary>Show evidence ({len(evidence)})</summary><code>'
                  + "<br>".join(_escape_html(value) for value in evidence) + '</code></details>') if evidence else "—"
-        rows.append((bin_filter(row), f'{name} {bin_kind} {status} {description}',
+        linked = trace.by_bin.get((key, identity), ())
+        if linked:
+            proof = '<details><summary>Test cases (' + str(len(linked)) + ')</summary>' + ''.join(
+                f'<p>{trace.case_link(index)} × {hits}</p>' for index, hits in linked.items()) + '</details>' + proof
+        info = trace.analysis[key].bins.get(identity)
+        support = f'{info.passed if info.passed is not None else "—"} · {info.state}' if info else '—'
+        rows.append((bin_filter(row), f'{name} {bin_kind} {status} {support} {description}',
             f'<th scope="row"><code>{_escape_html(name)}</code></th>'
-            f"<td>{_escape_html(bin_kind)}</td><td>{count}</td><td>{required_hits}</td>"
-            f'<td class="{status_class}">{status}</td>'
-            f"<td><code>{_escape_html(description)}</code></td><td>{proof}</td>"))
+            f'<td>{_escape_html(bin_kind)}</td><td>{count}</td><td>{required_hits}</td>'
+            f'<td class="{status_class}">{status}</td><td>{support}</td>'
+            f'<td><code>{_escape_html(description)}</code></td><td data-bin-id="{quote(identity, safe="")}">{proof}</td>'))
     parts.append(navigation.paged_table("Search bins", ("Bin", "Kind", "Hits", "Required hits", "Status",
-                     "Matcher / definition", "Run evidence"), rows, bins=True, key="bins"))
+                     'PASS hits / evidence', "Matcher / definition", "Run evidence"), rows, bins=True, key="bins"))
     return "".join(parts)
 
 
@@ -605,7 +649,8 @@ def generate_unified_coverage_site(
     native_reports: Mapping[str, str] | None = None,
     native_viewers: Mapping[str, str] | None = None,
     output_dir: str | Path,
-    title: str = "Unified Coverage Report",
+    title: str = "Toffee Verification Report",
+    verification_plan: str | Path | None = None,
     coverview_inputs: Sequence[tuple[str, str | Path]] = (),
     coverview_source_root: str | Path | None = None,
     coverview_source_maps: Sequence[tuple[str, str | Path]] = (),
@@ -622,6 +667,7 @@ def generate_unified_coverage_site(
         root,
         inputs=(
             *functional_paths,
+            *((verification_plan,) if verification_plan else ()),
             *(path for _, path in line_coverage),
             *(path for _, path in coverview_inputs),
             *_protected_report_files(),
@@ -654,10 +700,24 @@ def generate_unified_coverage_site(
         (assets / "site.css").write_text("\n".join((templates / name).read_text(encoding="utf-8")
                                                    for name in ("coverage_site.css", "coverage_navigation.css")),
                                          encoding="utf-8")
-        shutil.copyfile(templates / "coverage_interaction.js", assets / "interaction.js")
+        (assets / 'interaction.js').write_text(_interaction_script(), encoding='utf-8')
 
+        trace = Trace(functional, (functional or {}).get('test_cases', ()))
+        queue, gaps = trace.issues(True)
+        _write_site_page(root / 'cases/index.html', 'By test', trace.directory(True),
+                         root_prefix='../', section='cases')
+        for index, case in enumerate(trace.cases):
+            _write_site_page(root / 'cases' / f'{index}.html', case['nodeid'], trace.case_page(index),
+                             root_prefix='../', section='cases')
+        _write_site_page(root / 'functional/points.html', 'By function', trace.points(True),
+                         root_prefix='../', section='points')
+        _write_site_page(root / 'functional/matrix.html', 'Coverage lookup', trace.matrix(True),
+                         root_prefix='../', section='matrix')
+        _write_site_page(root / 'functional/gaps.html', 'Bin evidence gaps', gaps, root_prefix='../', section='gaps')
+        _write_site_page(root / 'functional/plan.html', 'Verification plan', trace.plan(read_plan(verification_plan), True),
+                         root_prefix='../', section='plan')
         if functional is not None:
-            for group in functional["groups"]:
+            for group_index, group in enumerate(functional["groups"]):
                 slug = _site_slug(group["instance"])
                 relative = f"groups/{slug}/index.html"
                 group_root = root / "functional" / "groups" / slug
@@ -672,18 +732,20 @@ def generate_unified_coverage_site(
                         group_root / "points" / f'{_site_slug(item["name"])}.html',
                         f'{group["instance"]} · point · {item["name"]}',
                         _functional_item_page(
-                            item, point_schema[item["name"]], kind="point", origins=group.get("origins")
+                            item, point_schema[item["name"]], kind="point", trace=trace, group_index=group_index
                         ),
                         root_prefix="../../../../",
+                        section="points",
                     )
                 for item in group.get("crosses", ()):
                     _write_site_page(
                         group_root / "crosses" / f'{_site_slug(item["name"])}.html',
                         f'{group["instance"]} · cross · {item["name"]}',
                         _functional_item_page(
-                            item, cross_schema[item["name"]], kind="cross", origins=group.get("origins")
+                            item, cross_schema[item["name"]], kind="cross", trace=trace, group_index=group_index
                         ),
                         root_prefix="../../../../",
+                        section="points",
                     )
                 _write_site_page(
                     root / "functional" / relative,
@@ -745,7 +807,9 @@ def generate_unified_coverage_site(
         )
 
         overview = navigation.overview(functional, line_reports, rtl_coverage, links, site=True,
+                                        results=trace.results(True), point_summary=trace.point_summary(True),
                                         has_coverview=bool(coverview_pages))
+        overview += queue + trace.points(True, preview=True)
         _write_site_page(root / "index.html", title, overview, root_prefix="", section="overview")
         _commit_site(root, site)
     except BaseException:
@@ -833,9 +897,25 @@ def _rtl_summary(datasets: Sequence[Mapping[str, Any]]) -> str:
                 'coverage count execution targets; several can share one source line. '
                 'Counts and scopes are shown separately for each dataset.</p>']
     for data in datasets:
-        sections.append(f'<details class="rtl-details"><summary>{_escape_html(data["name"])} · '
-                        f'{_escape_html(data["simulator"])}</summary><p>{_escape_html(data["scope"])}</p>'
-                        '<div class="table-scroll">'
+        native = data.get('native_summary', {})
+        expand = ' open' if native else ''
+        sections.append(f'<details class="rtl-details"{expand}><summary>{_escape_html(data["name"])} · '
+                        f'{_escape_html(data["simulator"])}</summary><p>{_escape_html(data["scope"])}</p>')
+        if native:
+            sections.append('<h3>Verilator native points</h3><p>Matches <code>verilator_coverage --report summary</code> '
+                            'for recorded types. Native line counts instrumentation points, not source lines.</p>')
+            if 'point' in native:
+                sections.append('<p class="warn">Untyped records appear as point. The breakdown below infers '
+                                'legacy types from page names where available.</p>')
+            sections.append('<div class="native-grid">')
+            for key, value in native.items():
+                covered, total = value['covered'], value['total']
+                rate = covered * 100 / total
+                sections.append(_metric(key, f'{rate:.1f}%', f'{covered} / {total} points', rate))
+            sections.append('</div><h3>Source projection &amp; normalized metrics</h3>'
+                            '<p>Coverview uses distinct source lines in line and branch spans. '
+                            'The normalized block metric counts Verilator line points.</p>')
+        sections.append('<div class="table-scroll">'
                         '<table><thead><tr><th>Metric</th><th>Unit</th><th>Covered / total</th>'
                         '<th>Coverage</th><th>Basis</th></tr></thead><tbody>')
         for kind, row in data["metrics"].items():
@@ -877,7 +957,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="append",
         default=[],
         type=Path,
-        help="Toffee functional-coverage JSON; repeat to merge shards",
+        help="one runner export, or repeat for raw coverage shards from the same execution",
     )
     parser.add_argument(
         "--line-coverage",
@@ -913,7 +993,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=Path,
         help="navigable multi-page output directory with annotated source",
     )
-    parser.add_argument("--title", default="Unified Coverage Report")
+    parser.add_argument("--title", default="Toffee Verification Report")
+    parser.add_argument('--verification-plan', type=Path, help='JSON requirements and check bindings')
     parser.add_argument("--template", type=Path)
     parser.add_argument("--coverview-source-root", type=Path, metavar="DIR",
                         help="read and embed covered source files under this local directory")
@@ -936,6 +1017,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ValueError as error:
         parser.error(str(error))
     sources = [*args.functional, *args.rtl_data, *(path for _, path in args.line_coverage)]
+    if args.verification_plan:
+        if not (args.site or args.output):
+            parser.error('verification plan requires --output or --site')
+        sources.append(args.verification_plan)
+        try:
+            read_plan(args.verification_plan)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
     sources.extend(file for path in args.rtl_data if path.is_dir()
                    for file in rtl_data.metric_paths(path).values() if file.exists())
     for option, _, _ in adapters:
@@ -993,19 +1082,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             rtl_data.write_report(args.rtl_output, rtl_reports)
         except (OSError, ValueError) as error:
             parser.error(str(error))
-    if args.output is not None:
-        generate_unified_coverage_report(
-            functional_paths=args.functional,
-            line_coverage=args.line_coverage,
-            rtl_coverage=rtl_reports,
-            native_reports=reports,
-            native_viewers=viewers,
-            output=args.output,
-            title=args.title,
-            template=args.template,
-        )
-    if args.site is not None:
-        try:
+    try:
+        if args.output is not None:
+            generate_unified_coverage_report(
+                functional_paths=args.functional,
+                line_coverage=args.line_coverage,
+                rtl_coverage=rtl_reports,
+                native_reports=reports,
+                native_viewers=viewers,
+                output=args.output,
+                verification_plan=args.verification_plan,
+                title=args.title,
+                template=args.template,
+            )
+        if args.site is not None:
             generate_unified_coverage_site(
                 functional_paths=args.functional,
                 line_coverage=args.line_coverage,
@@ -1013,13 +1103,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 native_reports=reports,
                 native_viewers=viewers,
                 output_dir=args.site,
+                verification_plan=args.verification_plan,
                 title=args.title,
                 coverview_inputs=args.verilator_dat,
                 coverview_source_root=args.coverview_source_root,
                 coverview_source_maps=args.coverview_source_map,
             )
-        except (OSError, ValueError) as error:
-            parser.error(str(error))
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
     return 0
 
 

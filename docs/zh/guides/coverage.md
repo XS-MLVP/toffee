@@ -362,6 +362,13 @@ toffee-coverage-report \
 - 内置 Coverview 生成的逐文件、逐行 RTL 详情；
 - functional 与 line coverage 的统一导航。
 
+使用 `toffee run --export-coverage-json` 生成的 `functional-coverage.json` 重建 `--site` 或
+`--output` 时，会保留[用例结果与功能点的双向链接](runner.md)。Runner 导出已汇总本轮全部 worker，
+请将它作为唯一的 `--functional` 输入。只有同一轮的原始 `CoverageDatabase` 分片才重复传入 `--functional`。
+普通 `CoverageDatabase` 文件
+若在 `run_metadata` 中提供 `nodeid` 或 `test`，也可按实际命中关联来源；没有 pytest 判定时
+显示 `UNKNOWN`，不计入通过率。匿名采样仅展示已有的运行证据。
+
 完整样例见
 [functional_coverage.py](https://github.com/XS-MLVP/toffee/blob/main/examples/coverage/functional_coverage.py)。
 
@@ -387,7 +394,9 @@ toffee-coverage-report \
 - `--verilator-dat` 读取原始 DAT。行和分支记录都可能携带可执行源码范围；按文件和行号去重，
   对应的任一计数大于零，该行即命中。同一行可以已命中，同时仍有未命中的分支结果。
   分支、翻转、表达式、FSM 等指标仍按原始点分别统计；翻转、表达式、FSM 不计入源码行。
-  大于零的命中规则可能与 `verilator_coverage` 显示的阈值不同。
+  `native_summary` 按 DAT 原始 `t` 类型统计非零采样点，可与 `verilator_coverage --report summary`
+  的非空类型对照。原生 `line` 是采样点数；`metrics.line` 与 Coverview 展示展开后的源码行数。
+  旧 DAT 缺少 `t` 时，原生汇总记为 `point`，规范化明细仍从 `page` 推断类型。
 - `--vcs-json` 读取 Picker 的 VCS 查询工具 `coverage/coverage` 输出的 schema v1 JSON；
   例如使用 `--database DUT.vdb --kind line --kind branch --kind toggle --kind condition --kind fsm`。
   VCS 的 `line` 按语句计，`fsm` 是当前查询工具的跳转统计。查询结果缺少完整源码行
@@ -407,7 +416,7 @@ toffee-coverage-report \
 
 ### 从总览排查覆盖缺口
 
-**Functional**（功能覆盖）和 **RTL & line**（RTL 与行覆盖）是两个独立的一级入口。
+**Functional verification**（功能验证）可按用例或功能点查看本轮覆盖。点击关联数量可双向查询；**RTL coverage** 是独立入口。
 点击 **Review functional gaps**，可从覆盖组进入覆盖点或交叉，再查看具体 bin。搜索会匹配当前列表
 的全部条目，而不只是当前页；长列表每页显示 50 行，支持直接跳页。bin 可按零命中、部分命中未达阈值、
 非法命中筛选。选择 **All** 可查看已达标、忽略或排除的条目；忽略和排除不算作覆盖缺口。
@@ -443,7 +452,7 @@ toffee-coverage-report --verilator-dat DUT=coverage.dat \
 映射目录前缀；可重复指定，优先匹配最长前缀。建议提供产生该 DAT 的同版本源码。
 未指定源码目录、文件缺失或超出指定目录时，详情页仍保留可定位的计数，但不显示对应源码内容。
 
-在 **RTL & line → Verilator source coverage** 中打开 Coverview，或点击 **First uncovered line**。
+在 **RTL coverage → Verilator source coverage** 中打开 Coverview，或点击 **First uncovered line**。
 每份包含源码位置的 `--verilator-dat` 输入生成一个独立的离线页面。源码行与 Toffee 摘要一样从行和分支记录投影；
 分支结果、翻转、表达式、FSM 状态和跳转单独显示。未记录源码位置的点仍可计入
 Toffee 的摘要，但不能在查看器中定位。`--line-coverage NAME=PATH` 也走 Coverview；已有 LCOV

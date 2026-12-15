@@ -16,6 +16,7 @@ from .data import BundleValue
 from .components import _start_monitor
 from ._reactor_context import current_reactor
 from ._cleanup_errors import raise_cleanup_errors
+from ._coverage_capture import record_check
 from ._scoreboard_matching import Association, cycle_deadline
 from .execution import Execution
 from .reactor import Reactor
@@ -328,8 +329,9 @@ class Scoreboard(Generic[RequestT, ExpectedT, ActualT]):
         self._checked += 1
         try:
             self.compare(expected, actual)
-        except ScoreboardMismatch:
+        except ScoreboardMismatch as error:
             self._failed += 1
+            record_check(self.name, False, str(error))
             raise
         except AssertionError as cause:
             self._failed += 1
@@ -350,9 +352,11 @@ class Scoreboard(Generic[RequestT, ExpectedT, ActualT]):
             )
             if self._first_failure is None:
                 self._first_failure = error
+            record_check(self.name, False, str(error))
             raise error from cause
         else:
             self._passed += 1
+            record_check(self.name, True)
 
     def bind(
         self,

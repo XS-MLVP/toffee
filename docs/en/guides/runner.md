@@ -10,9 +10,56 @@ toffee run tests/ --workers 8 --output output/regression-001
 ```
 
 Replace `tests/` with your project's test directory and choose a new `--output` directory.
-The terminal prints the artifact directory at completion. When coverage exists, open `coverage.html`
-and also check pytest's result and the command exit code. See [Runner reference](../reference/runner.md)
+The terminal prints the artifact directory at completion. Each `coverage.html` summarizes one `toffee run`
+across all its workers. Also check pytest's result and the command exit code. See [Runner reference](../reference/runner.md)
 for all options and file definitions.
+
+## Trace a test to its coverage or a point to its tests
+
+- **Test results** counts each outcome. The pass rate is PASS divided by all cases with a verdict,
+  including skipped and UNCERTAIN cases. The overview previews up to three examples, grouping cases
+  with the same outcome and identical nonempty diagnostic. Select the outcome count for the full list,
+  then select a case for its diagnostic, observed normal bins and hit counts.
+- **By function** lists each instance's items, coverage, goals and linked case counts. Select a
+  name for **Contributing test cases**, or expand **Test cases** on an individual bin. Select a test
+  to see its other contributions. Hits below the bin threshold are included.
+- Shared groups contribute only the increments observed in each test. Hits cleared by `reset()` are
+  absent from the final report. A failing case can contribute hits; meeting a goal and passing a test
+  are independent results.
+
+**Observed** includes all collected hits. **PASS only** sums only PASS contributions before applying
+normal-bin thresholds, item weights and the average across groups. Missing attribution, unknown verdicts
+or incomplete collection can make a value unavailable (`—`). A bin needing three hits with one PASS hit
+and two FAIL hits is **Non-PASS dependent**. A bin reaching its threshold exclusively in failed or
+errored cases is **Failed only**. Select counts in **Needs attention** to filter the list.
+
+**Coverage lookup** scopes the matrix to one test or coverage item:
+
+- In **By test**, select **Items hit** to find the points and crosses hit by that test.
+- In **By function**, select **Cases**, **PASS**, or **Fail / error** to find the tests that contributed hits.
+
+Each cell counts distinct normal bins. Color indicates the test verdict. Select a cell for this test's
+hits, the run total, the threshold and PASS hits. **Unique only** selects bins with all recorded hits
+from one case in this run. **Coverage model** opens the covergroup directory.
+
+## Connect plans and checks in this run
+
+```bash
+toffee run examples/transactions/test_pipeline_coverage.py --output output/pipe-a \
+  --verification-plan examples/transactions/pipeline_plan.json --export-coverage-json
+```
+
+**Plan & checks** accepts a JSON `requirements` list with unique `id` values. Optional fields are
+`title`, `description`, `tests` (exact pytest node IDs), `coverage` (`group` instance plus `point` or
+`cross`, optionally restricted to normal `bins` by ID; use the exported `id` for crosses), and `checks`
+(check names). Unbound requirements are unmeasured. Plans do not produce hits or alter verdicts.
+Pass the same `--verification-plan` to `toffee-coverage-report` when rebuilding from this run's
+exported functional database.
+
+The runner records `Scoreboard.check()` comparisons by scoreboard name. Inject the `toffee_assert`
+fixture and call `toffee_assert("ready", ready, "expected ready")` to record named assertions; failure
+raises `AssertionError`. Ordinary pytest assertions only contribute uncaught failures. If a requirement
+binds coverage or tests, its checks are scoped to planned or contributing cases, not individual transactions.
 
 ## Select tests and worker count
 
@@ -113,7 +160,7 @@ Start with pytest's errors, then inspect this run's `manifest.json`.
 | Manifest is `committed`, but tests FAIL | Preserve the first failure. Check the assertion or Scoreboard difference against the spec, stimulus and sample phase. Fix confirmed test errors; keep DUT violations failing. |
 | Manifest is `incomplete` | Read `errors` and worker logs; check crashes, incomplete collection, or incompatible models; preserve inputs |
 | `cleanup_error` exists | Check permissions and open files; committed final artifacts remain valid |
-| Tests pass without `coverage.html` | Check that groups were created and sampled, or that native DUT discovery succeeded |
+| The report shows only test results | Check that groups were created and sampled, or that native DUT discovery succeeded |
 
 To retain successful runs' per-process intermediate data for comparison, add `--keep-coverage-inputs`
 to a new run. Aggregation failures already preserve available inputs without requiring a rerun.

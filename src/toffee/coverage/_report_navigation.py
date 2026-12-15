@@ -1,6 +1,7 @@
 """Presentation helpers shared by single-file and multi-page coverage reports."""
 from __future__ import annotations
 
+from hashlib import sha256
 from html import escape
 import json
 import re
@@ -10,6 +11,30 @@ from urllib.parse import urlsplit
 
 _NATIVE_TOOLS = {"vcs": ("VCS", "URG", "Verdi"), "uvs": ("UVS", "uvcov", "UVD")}
 PAGE_SIZE = 50
+
+
+def slug(value: str) -> str:
+    readable = re.sub(r"[^A-Za-z0-9_.-]+", "-", value).strip("-.") or "item"
+    return f"{readable[:48]}-{sha256(value.encode('utf-8')).hexdigest()[:8]}"
+
+
+def header(section='overview', prefix=None):
+    def link(key, path, text, current):
+        href = f'#{key}' if prefix is None else prefix + path
+        active = ' aria-current="page"' if current else ''
+        return f'<a href="{href}" data-view="{key}"{active}>{text}</a>'
+
+    inside = section not in ('overview', 'rtl')
+    top = (link('overview', 'index.html', 'Overview', section == 'overview')
+           + link('points', 'functional/points.html', 'Functional verification', inside)
+           + link('line', 'line/index.html', 'RTL coverage', section == 'rtl'))
+    tabs = ''.join(link(key, path, label, section == key) for key, path, label in (
+        ('points', 'functional/points.html', 'By function'), ('cases', 'cases/index.html', 'By test'),
+        ('gaps', 'functional/gaps.html', 'Bin gaps'),
+        ('functional', 'functional/index.html', 'Coverage model'), ('plan', 'functional/plan.html', 'Plan & checks')))
+    hidden = '' if inside else ' hidden'
+    return (f'<header><nav aria-label="Verification sections">{top}</nav>'
+            f'<nav class="subnav" aria-label="Functional views"{hidden}>{tabs}</nav></header>')
 
 
 def script_json(value: Any) -> str:
@@ -87,27 +112,30 @@ def group_status(group: Mapping[str, Any]) -> str:
     return "Goals met" if group["covered"] else "Goals not met"
 
 
-def filter_controls(label: str, *, default: str = "gaps", bins: bool = False) -> str:
+def filter_controls(label: str, *, default: str = "gaps", bins: bool = False,
+                    outcomes: Sequence[str] = ()) -> str:
     first = ' selected' if default == "gaps" else ''
     second = ' selected' if default == "all" else ''
     extra = ('<option value="zero">Zero hits</option><option value="partial">Below threshold (hit)</option>'
              '<option value="illegal">Illegal hits</option>') if bins else ''
+    extra += ''.join(f'<option value="{escape(status)}">{escape(status)}</option>' for status in outcomes)
+    attention = '' if outcomes else f'<option value="gaps"{first}>Needs attention</option>'
     return (f'<div class="filter-bar" data-filter-controls hidden><label>{escape(label)} '
              '<input type="search" data-filter-query></label>'
              '<label>Show <select data-filter-mode>'
-             f'<option value="gaps"{first}>Needs attention</option><option value="all"{second}>All</option>'
+            f'{attention}<option value="all"{second}>All</option>'
              f'{extra}</select></label><p class="muted" role="status" data-filter-count></p></div>')
 
 
 def paged_table(label: str, columns: Sequence[str], rows: Sequence[tuple[str, str, str]], *, bins: bool = False,
-                key: str = "table") -> str:
+                key: str = "table", outcomes: Sequence[str] = (), show_all: bool = False, static: bool = False) -> str:
     """Render a bounded first page; overflow rows stay inert until selected in the browser.
 
     Rows are (filter status, plain search text, escaped cell markup). The DOM size
     does not grow with the number of rows, and small tables remain readable without JS.
     """
     attention = any(status for status, _, _ in rows)
-    default = "gaps" if attention else "all"
+    default = "gaps" if attention and not (outcomes or show_all) else "all"
     first = "".join(f'<tr data-filter-row data-attention="{int(bool(status))}" data-status="{status}" '
                     f'data-search="{escape(search)}">{cells}</tr>' for status, search, cells in rows[:PAGE_SIZE])
     tail = rows[PAGE_SIZE:]
@@ -115,7 +143,9 @@ def paged_table(label: str, columns: Sequence[str], rows: Sequence[tuple[str, st
             f'<noscript><p>Showing the first {PAGE_SIZE} of {len(rows)} rows. Enable JavaScript to browse all rows.</p></noscript>'
             if tail else '')
     head = "".join(f'<th scope="col">{escape(column)}</th>' for column in columns)
-    return (f'<div data-coverage-filter="{escape(key)}">{filter_controls(label, default=default, bins=bins)}'
+    if static:
+        return f'<div class="table-scroll"><table><thead><tr>{head}</tr></thead><tbody>{first}</tbody></table></div>'
+    return (f'<div data-coverage-filter="{escape(key)}">{filter_controls(label, default=default, bins=bins, outcomes=outcomes)}'
             f'<div class="table-scroll"><table><thead><tr>{head}</tr></thead><tbody>{first}</tbody></table></div>'
             f'{data}</div>')
 
@@ -138,9 +168,28 @@ def group_directory(functional: Mapping[str, Any] | None, href: Callable[[str], 
                        key="groups")
 
 
+def ring(label: str, value: float, detail: str, *, precision: int = 1) -> str:
+    """The graphic is decorative: both the rate and its basis remain visible as text."""
+    percent = f'{value:.{precision}f}%'
+    return (f'<div class="kpi" title="{escape(label)}: {percent} · {escape(detail)}">'
+            f'<span class="ring" style="--fill:{value:.4f}%"><b>{percent}</b></span>'
+            f'<div><strong>{escape(label)}</strong><span>{escape(detail)}</span></div></div>')
+
+
+def progress(value: float | None) -> str:
+    if value is None:
+        return ''
+    return f'<div class="track" aria-hidden="true"><i style="width:{value:.4f}%"></i></div>'
+
+
+def measure(label: str, detail: str, value: float | None) -> str:
+    return (f'<div class="measure"><strong>{escape(label)}</strong><span>{escape(detail)}</span></div>'
+            + progress(value))
+
+
 def overview(functional: Mapping[str, Any] | None, line_reports: Sequence[Mapping[str, Any]],
              rtl_reports: Sequence[Mapping[str, Any]], links: Mapping[str, Mapping[str, str]], *, site: bool,
-             has_coverview: bool = False) -> str:
+             has_coverview: bool = False, results: str = '', point_summary: str = '') -> str:
     functional_href = 'functional/index.html' if site else '#functional'
     rtl_href = 'line/index.html' if site else '#line'
     groups = functional["groups"] if functional else ()
@@ -155,30 +204,42 @@ def overview(functional: Mapping[str, Any] | None, line_reports: Sequence[Mappin
         if incomplete:
             issues.append(f'{incomplete} {"group" if incomplete == 1 else "groups"} with incomplete collection')
         diagnostics = f'<p>{" · ".join(issues)}</p>' if issues else ''
-        func = (f'<p class="metric">{len(groups) - pending} / {len(groups)} groups accepted</p>'
-                f'<p>{gaps} {"bin" if gaps == 1 else "bins"} below threshold · Weighted coverage '
-                f'{functional["coverage"]:.2f}%</p>{diagnostics}'
-                f'<a class="action primary" href="{functional_href}">{"Review functional gaps" if pending or gaps else "Browse functional coverage"}</a>')
+        accepted = len(groups) - pending
+        func = (ring('Weighted coverage', functional['coverage'],
+                     f'{gaps} {"bin" if gaps == 1 else "bins"} below threshold', precision=2)
+                + diagnostics + measure('Covergroups', f'{accepted} / {len(groups)} groups accepted',
+                                        100 * accepted / len(groups)) + point_summary
+                + f'<a class="action primary" href="{functional_href}">{"Review functional gaps" if pending or gaps else "Browse functional coverage"}</a>')
     else:
-        func = '<p>No functional coverage input.</p>'
+        func = ''
     rtl = []
     for data in rtl_reports[:4]:
-        row = data["metrics"].get("line")
-        if row and row["status"] == "measured":
-            summary = f'{row["covered"] / row["total"]:.1%} · {row["covered"]} / {row["total"]} source lines'
-        elif row and row["status"] == "no_targets":
-            summary = 'No source-line targets reported'
+        native = data.get('native_summary', {})
+        row = data['metrics'].get('line')
+        label = 'Source projection' if native else data['name']
+        if row and row['status'] == 'measured':
+            rtl.append(ring(label, 100 * row['covered'] / row['total'],
+                            f'{row["covered"]} / {row["total"]} source lines'))
         else:
-            summary = 'Source-line coverage unavailable in this input'
-        rtl.append(f'<p class="rtl-overview-row"><strong>{escape(data["name"])}</strong> '
-                   f'<span>{summary}</span></p>')
-    for data in line_reports[:4 - len(rtl)]:
-        summary = (f'{data["line_coverage"]:.2f}% · {data["lines_hit"]} / {data["lines_found"]} source lines'
-                   if data["lines_found"] else 'No source-line targets reported')
-        rtl.append(f'<p class="rtl-overview-row"><strong>{escape(data["name"])} (LCOV)</strong> '
-                   f'<span>{summary}</span></p>')
-    remaining = len(rtl_reports) + len(line_reports) - len(rtl)
-    if remaining:
+            summary = ('No source-line targets reported' if row and row['status'] == 'no_targets'
+                       else 'Source-line coverage unavailable in this input')
+            rtl.append(f'<p><strong>{escape(label)}</strong> · {summary}</p>')
+        if native:
+            rtl.append(f'<strong class="dataset">{escape(data["name"])} · Verilator points</strong>')
+            for kind in ('line', 'branch', 'expr', 'toggle', 'fsm_state', 'fsm_arc', 'point'):
+                if kind in native:
+                    hit, total = native[kind]['covered'], native[kind]['total']
+                    rtl.append(measure(kind, f'{hit} / {total} · {hit / total:.1%}', 100 * hit / total))
+    limit = max(0, 4 - len(rtl_reports))
+    for data in line_reports[:limit]:
+        label = f'{data["name"]} (LCOV)'
+        if data['lines_found']:
+            rtl.append(ring(label, data['line_coverage'],
+                            f'{data["lines_hit"]} / {data["lines_found"]} source lines', precision=2))
+        else:
+            rtl.append(f'<p><strong>{escape(label)}</strong> · No source-line targets reported</p>')
+    remaining = len(rtl_reports) + len(line_reports) - 4
+    if remaining > 0:
         rtl.append(f'<p class="muted">{remaining} more datasets in RTL coverage</p>')
     if links:
         rtl.append('<p>Native simulator reports and viewers available.</p>')
@@ -187,13 +248,21 @@ def overview(functional: Mapping[str, Any] | None, line_reports: Sequence[Mappin
         rtl.append(f'<a class="action" href="{href}">View Verilator source coverage in Coverview</a>')
     if rtl or line_reports:
         rtl.append(f'<a class="action primary" href="{rtl_href}">Browse RTL coverage</a>')
+    cards = []
+    missing = []
+    for key, label, title, body in (('cases', 'Tests', 'Test results', results),
+                                    ('functional', 'Functional', 'Functional coverage', func),
+                                    ('rtl', 'RTL', 'RTL &amp; line coverage', ''.join(rtl))):
+        if body:
+            cards.append(f'<article class="card {key}-card"><p class="eyebrow">0{len(cards)+1} / {label}</p>'
+                         f'<h2>{title}</h2>{body}</article>')
+        else:
+            missing.append(title)
+    note = f'<p class="muted">No data provided: {" · ".join(missing)}.</p>' if missing else ''
     return ('<section aria-label="Coverage overview" class="coverage-overview">'
-            '<div class="grid"><article class="card functional-card"><p class="eyebrow">01 / Functional</p>'
-            '<h2>Functional coverage</h2>' + func +
-            '</article><article class="card rtl-card"><p class="eyebrow">02 / RTL</p><h2>RTL &amp; line coverage</h2>' +
-            (''.join(rtl) if rtl else '<p>No RTL coverage input.</p>') +
-            '</article></div><p class="muted">Functional and RTL coverage are independent. '
-            'Coverage does not indicate whether tests passed.</p></section>')
+            f'<div class="grid">{"".join(cards)}</div>{note}'
+            '<p class="muted">Observed includes all collected hits. PASS only reapplies bin thresholds to passing tests. '
+            'A dash indicates unavailable evidence. Coverage does not indicate whether tests passed.</p></section>')
 
 
 def native_section(rtl_reports: Sequence[Mapping[str, Any]], links: Mapping[str, Mapping[str, str]], *,

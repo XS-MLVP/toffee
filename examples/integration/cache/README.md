@@ -17,13 +17,68 @@ export CACHE_DUT_PARENT="$PWD/output/cache-dut"
   --fs "$PICKER_ROOT/example/CacheSignalCFG/Cache.v" \
   --lang python --sname Cache --tname CacheSignalCFG \
   --tdir "$CACHE_DUT_PARENT/CacheSignalCFG" --sdir "$PICKER_ROOT/template" \
-  --autobuild true --rw mem_direct --vpi --coverage -V '--no-timing --assert' -j 8
+  --autobuild true --cp_lib false --rw mem_direct --vpi --coverage -V '--no-timing --assert' -j 8
 export PYTHONPATH="$CACHE_DUT_PARENT${PYTHONPATH:+:$PYTHONPATH}"
 ```
 
-`--vpi` 提供失败诊断所需的内部状态；生成包必须含 `signal_tree`。若旧包缺少
-`XTriggerEngine.ClearExecutionState`，需更新 Picker 使用的 xspcomm 后重新生成 DUT，
-仅修改外部 PYTHONPATH 可能仍然加载生成包内的旧 binding。
+`--vpi` 提供内部状态。示例可绑定 `signal_tree`，也可直接使用 Picker 生成的 XPort 子端口。
+`--cp_lib false` 使用当前 Python 环境中的 `uc-xcomm`。请确保 DUT 与 xcomm 的 ABI 及 SWIG
+绑定版本匹配。
+
+## 在一份报告中追溯完整 Cache 的验证结果
+
+在仓库根目录激活安装了 `.[test]` 的环境，设置 `PICKER_ROOT` 后运行：
+
+```bash
+export PICKER_ROOT=/path/to/picker
+CACHE_WORKERS=12 bash examples/integration/cache/run_report.sh output/cache-report
+```
+
+[脚本](run_report.sh)默认构建 `Cache.v`，已设置 `CACHE_DUT_PARENT` 时复用上一步构建的
+`CacheSignalCFG`。输出目录必须是新路径；机器资源有限时可减小 `CACHE_WORKERS`（默认 4）。
+脚本只执行一次 `toffee run`，同时选取以下两组用例：
+
+- [64 个种子](cache_report.py)：每个种子使用独立 DUT，先跑定向访问和一致性检查，再执行 128 次
+  随机操作。随机写之后还会读回，所以随机操作数不等于 CPU 事务数。
+- [8 个定向用例](test_cache_internal.py)：refill 期间接受请求、probe 和 CPU 竞争、MMIO 读写背压、
+  CPU 响应背压，以及 refill、writeback、release 期间复位。只运行脚本列出的测试节点。
+
+README 截图使用 Picker `46825bd` 的 `Cache.v`（3,046 行）、Verilator 5.052、Python 3.12、
+`uc-xcomm` 2.0.0 和 SWIG 4.5.1。这轮 64 个种子共执行 20,133 笔 CPU 事务，其中 15,296 笔读数据
+经过比较。全轮 72 条测试均通过，记录的 16,647 次检查均通过，功能覆盖率为 74.62%。
+首页 RTL 圆环显示命中 488 / 502 个源码行；下方 `line` 条显示命中 80 / 86 个 Verilator 插桩点。
+不同工具版本的插桩和源码范围可能不同。
+
+用浏览器打开 `output/cache-report/run/coverage.html`。下面两条路径都能回答“谁覆盖了写回时复位”：
+
+1. **By test** 搜索 `inflight_cache_control[writeback]`，点击用例名。用 `RESET-CONTROL`
+   过滤 **Observed bins**，点击 `writeback` 查看阈值和证据。也可点击 **Items hit** 的数字，
+   再选 **Unique only** 看该用例独占的 bin。
+2. **By function** 搜索 `CACHE-INT-RESET-CONTROL`，点 **Cases** 的数字，再选 **Unique only**。
+   比较三个复位用例，点单元格打开 **Hit evidence**，从 bin 名返回覆盖点。
+
+在 **Plan & checks** 展开用例数量和检查名，区分计划测试、实测贡献与检查结果。
+[报告绑定](report_plan.json)只演示 CPU 路径、probe、refill 和 reset 四项关联，项目完整设计义务
+仍见 [verification_plan.json](verification_plan.json)。在 **Bin gaps** 搜索 `zero_recovery`，
+在 **RTL coverage** 点击 **First uncovered line** 检查源码。源码位置需要结合当前构建判断；
+功能覆盖和 RTL 覆盖是两种独立证据。
+
+在支持 `--report summary` 的 Verilator 上核对原生点数。也可以从本轮 JSON 和 DAT 重建多页面站点：
+
+```bash
+run=output/cache-report/run
+dat=$(find "$run/native" -name coverage.dat -print -quit)
+verilator_coverage --report summary "$dat"
+toffee-coverage-report --functional "$run/functional-coverage.json" \
+  --verification-plan examples/integration/cache/report_plan.json \
+  --verilator-dat "DUTCacheSignalCFG=$dat" \
+  --coverview-source-root "$PICKER_ROOT/example/CacheSignalCFG" \
+  --site output/cache-report/site
+```
+
+`run/manifest.json` 记录判定、采集完整性、各 worker 的输入数量和产物哈希；`run.log` 保留
+pytest 输出；`cases/` 下保留每条用例的局部证据。分享时保留 `run/coverview/` 和 `coverage.html`
+的相对路径。报告、日志、覆盖数据库及 DUT 构建均保留在 `output/`。
 
 ## 先定向，再随机
 

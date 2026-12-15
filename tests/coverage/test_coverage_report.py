@@ -230,6 +230,12 @@ def test_site_shows_acceptance_exclusions_cross_kinds_and_evidence(tmp_path):
     cross, = (root / "crosses").glob("*.html")
     document = cross.read_text()
     assert "illegal" in document and "[&quot;zero&quot;, &quot;one&quot;]" in document
+    assert 'href="../../../../cases/0.html"' in document
+    assert 'case&lt;script&gt;' in document and 'UNKNOWN' in document
+    case_page = (tmp_path / 'site/cases/0.html').read_text()
+    assert 'Seed 17' in case_page and 'case<script>' not in case_page
+    assert f'/crosses/{cross.name}' in case_page
+    assert 'Outcomes unavailable' in (tmp_path / 'site/index.html').read_text()
     with pytest.raises(CoverageMergeError, match="duplicate|overlapping"):
         generate_unified_coverage_report(functional_paths=[path, path], output=tmp_path / "bad.html")
 
@@ -353,6 +359,15 @@ def test_cli_merges_partial_case_coverage_into_html_and_site(tmp_path):
     assert "Functional-point completion" not in overview
     assert "features/index.html" not in overview
     assert not (site / "features").exists()
+
+
+def test_anonymous_coverage_does_not_invent_test_verdicts_or_links(tmp_path):
+    group = CoverGroupDef('bus', (CoverPointDef('op', {'read': Bin.values(0)}),)).instantiate('dut')
+    group.sample({'op': 0})
+    source = CoverageDatabase([group]).write_json(tmp_path / 'functional.json')
+    doc = generate_unified_coverage_report(functional_paths=[source], output=tmp_path / 'coverage.html').read_text()
+    assert 'No test cases identified' in doc and '1 / 1 goals met' in doc
+    assert 'href="#case-0"' not in doc and '1 / 1 passed' not in doc
 
 
 @pytest.mark.parametrize("layout", ["single", "site"])

@@ -10,7 +10,9 @@ recursive-include design *.md *.py
 recursive-include benchmarks *.py *.md
 recursive-include examples *.py *.md *.sh *.cpp *.sv
 include examples/integration/cache/verification_plan.json
+include examples/integration/cache/report_plan.json
 include examples/integration/e203/verification_plan.json
+include examples/transactions/pipeline_plan.json
 prune output
 prune build
 prune dist

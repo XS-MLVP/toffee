@@ -55,7 +55,7 @@ toffee = "src/toffee"
 toffee = ["templates/*.html", "templates/*.css", "templates/*.js", "_vendor/coverview/*", "py.typed"]
 "toffee.skills" = ["toffee/SKILL.md"]
 "toffee.docs" = ["**/*.md"]
-"toffee.examples" = ["**/*.md", "**/*.sv", "**/*.cpp", "**/*.sh", "**/verification_plan.json"]
+"toffee.examples" = ["**/*.md", "**/*.sv", "**/*.cpp", "**/*.sh", "**/*_plan.json"]
 
 [tool.setuptools_scm]
 fallback_version = "2.0.0.dev0"

@@ -20,6 +20,9 @@ from ._runner_artifacts import read_checked
 from ._coverage_capture import capture
 from ._verilator_coverage import NativeCollector, merge
 from .coverage import CoverGroup, CoverageDatabase
+from .coverage._report_cases import Trace
+from .coverage._verification import read_plan
+from .scoreboard import ScoreboardError
 from .coverage.rtl import _coverview, from_verilator_dat
 from .coverage_report import (
     _render_unified_coverage_html, _write_verilator_viewers, build_unified_coverage_model,
@@ -51,6 +54,7 @@ def pytest_addoption(parser):
     group.addoption("--toffee-output")
     group.addoption("--toffee-keep-coverage-inputs", action="store_true")
     group.addoption("--toffee-export-coverage-json", action="store_true")
+    group.addoption('--toffee-verification-plan', type=Path)
     group.addoption("--toffee-native-coverage-tool")
     group.addoption("--toffee-no-coverview", action="store_true")
     parser.addini("toffee_coverview_source_root", "Source root for Toffee's Coverview reports")
@@ -146,6 +150,26 @@ def pytest_unconfigure(config):
 
 
 @pytest.fixture
+def toffee_assert():
+    """Check a named condition, retaining its evidence for a verification plan."""
+    from ._coverage_capture import record_check
+
+    def check(name: str, condition: bool, message: str = ''):
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError('a named assertion needs a nonempty name')
+        passed = bool(condition)
+        record_check(name, passed, str(message))
+        if not passed:
+            raise _NamedFailure(message or name)
+
+    return check
+
+
+class _NamedFailure(AssertionError):
+    pass
+
+
+@pytest.fixture
 def toffee_register_dut(request):
     """Register factory-owned DUTs before an early Finish(), without ownership transfer."""
     plugin = getattr(request.config, '_toffee_managed_coverage', None)
@@ -162,11 +186,25 @@ class _WorkerCoverage:
         self._next_group = count()
         self._pending: dict[int, CoverGroup] = {}
         self._snapshots: dict[int, dict[str, Any]] = {}
+        self._case_hits: dict[str, list[list[Any]]] = {}
+        self.checks = {}
+        self.current_case = None
         self._enabled = True
         self.keep = keep
         self.case_index = 0
         self.native = NativeCollector(root / "native", keep=keep, tool=tool)
         self.errors: list[str] = []
+
+    def record_check(self, name, passed, message=''):
+        if self.current_case is None:
+            return
+        checks = self.checks.setdefault(self.current_case, {})
+        if name not in checks:
+            checks[name] = dict(name=name, passed=0, failed=0)
+        check = checks[name]
+        check['passed' if passed else 'failed'] += 1
+        if not passed and message:
+            check.setdefault('message', message[:400])
 
     def register(self, group: CoverGroup) -> None:
         key = self._groups.get(group)
@@ -174,6 +212,9 @@ class _WorkerCoverage:
             key = next(self._next_group)
             self._groups[group] = key
             group._set_capture_enabled(self._enabled)
+            if self._enabled and group.samples:
+                # A fixture may first register a group sampled before pytest started.
+                self._snapshots[key] = group.report()
         if self._enabled:
             self._pending[key] = group
 
@@ -185,10 +226,31 @@ class _WorkerCoverage:
             if group._set_capture_enabled(enabled):
                 self._pending[key] = group
 
-    def _checkpoint(self) -> dict[int, dict[str, Any]]:
+    @staticmethod
+    def _new_hits(snapshot, previous):
+        # Shared groups are cumulative. A reset changes the active origin;
+        # imported origins from merge() are not observations of this test.
+        origin = snapshot["active_origin"]
+        for kind in ("points", "crosses"):
+            before = {row["name"]: row["provenance"] for row in previous.get(kind, ())}
+            for item in snapshot[kind]:
+                old = before.get(item["name"], {})
+                for bin_id, evidence in item["provenance"].items():
+                    if origin not in evidence:
+                        continue
+                    prior = old.get(bin_id, {}).get(origin, {}).get("count", 0)
+                    delta = evidence[origin]["count"] - prior
+                    if delta:
+                        yield [origin, kind, item["name"], bin_id, delta]
+
+    def _checkpoint(self, nodeid: str | None = None) -> dict[int, dict[str, Any]]:
         # Each object contributes only its latest state, including when it
         # is later released or reset. Retain its report, not its DUT binding.
         snapshots = {key: group.report() for key, group in self._pending.items()}
+        if nodeid is not None:
+            hits = self._case_hits.setdefault(nodeid, [])
+            for key, snapshot in snapshots.items():
+                hits.extend(self._new_hits(snapshot, self._snapshots.get(key, {})))
         self._snapshots.update(snapshots)
         self._pending.clear()
         return snapshots
@@ -206,8 +268,11 @@ class _WorkerCoverage:
                 existing.merge(group)
         return database
 
-    def end_case(self):
-        snapshots = self._checkpoint()
+    def end_case(self, nodeid: str | None = None):
+        # Long-lived collectors can advance without another manual sample().
+        self._pending.update((key, group) for group, key in self._groups.items()
+                             if group._collector is not None)
+        snapshots = self._checkpoint(nodeid)
         if self.keep and snapshots:
             database = self._database(snapshots.values())
             write(self.root / "cases" / f"{self.case_index:08d}.json", database.report())
@@ -221,9 +286,15 @@ class _WorkerCoverage:
         functional = None
         if self._snapshots:
             database = self._database(self._snapshots.values())
-            functional = write(self.root / "functional.json.gz", database.report(), compressed=True)
+            report = database.report()
+            # reset() discards an origin and all of its earlier contributions.
+            origins = {key for group in report['groups'] for key in group['origins']}
+            report['case_hits'] = {test: [hit for hit in hits if hit[0] in origins]
+                                   for test, hits in self._case_hits.items() if hits}
+            functional = write(self.root / "functional.json.gz", report, compressed=True)
         native = self.native.finish()
         return dict(version=1, worker=self.root.name, pytest_exitstatus=int(status),
+                    checks={test: list(entries.values()) for test, entries in self.checks.items()},
                     functional=functional, native=native, native_inputs=self.native.inputs,
                     errors=self.errors)
 
@@ -245,6 +316,10 @@ class _ExecutionCoverage:
         self.coverage = None
         self.capture = None
         if self.worker is None:
+            try:
+                self.plan = read_plan(config.getoption('toffee_verification_plan'))
+            except (OSError, ValueError) as error:
+                raise pytest.UsageError(str(error)) from error
             self.root.mkdir(parents=True, exist_ok=False)
             write(self.root / "manifest.json", dict(format="xreactor-execution", version=1, state="running"))
         if self.worker or not self.distributed:
@@ -296,11 +371,23 @@ class _ExecutionCoverage:
         enabled = marker is None or marker.args[0]
         try:
             if self.coverage:
+                # Take a baseline for any observations made outside a test,
+                # e.g. at module collection time.
+                self.coverage._checkpoint()
+                self.coverage.current_case = item.nodeid
                 self.coverage.set_enabled(enabled)
             yield
         finally:
             if self.coverage:
+                self.coverage.current_case = None
                 self.coverage.set_enabled(True)
+
+    def pytest_runtest_makereport(self, item, call):
+        if not self.coverage or not call.excinfo:
+            return
+        error = call.excinfo.value
+        if isinstance(error, AssertionError) and not isinstance(error, (ScoreboardError, _NamedFailure)):
+            self.coverage.record_check(f'assertion:{call.when}', False, str(error))
 
     def pytest_runtest_call(self, item):
         if self.coverage:
@@ -326,7 +413,7 @@ class _ExecutionCoverage:
         outcome = yield
         if self.coverage:
             try:
-                self.coverage.end_case()
+                self.coverage.end_case(item.nodeid)
             except Exception:
                 self.coverage.errors.append(traceback.format_exc())
                 if outcome.excinfo is None:
@@ -337,7 +424,13 @@ class _ExecutionCoverage:
     def pytest_runtest_logreport(self, report):
         if self.worker:
             return
-        self.reports.setdefault(report.nodeid, {})[report.when] = phase_record(report)
+        phase = phase_record(report)
+        if report.failed or report.skipped:
+            crash = getattr(report.longrepr, 'reprcrash', None)
+            message = crash.message if crash else (report.longrepr[-1] if isinstance(report.longrepr, tuple)
+                                                   else str(report.longrepr))
+            phase['message'] = str(message).strip().partition('\n')[0][:400]
+        self.reports.setdefault(report.nodeid, {})[report.when] = phase
 
     @pytest.hookimpl(optionalhook=True)
     def pytest_testnodedown(self, node, error):
@@ -392,6 +485,8 @@ class _ExecutionCoverage:
         if self.errors or session.exitstatus not in (0, 1):
             raise ValueError(f"incomplete execution: {self.errors}, exit={session.exitstatus}")
         database = CoverageDatabase()
+        case_hits = {}
+        checks = {}
         native: dict[str, list[dict[str, Any]]] = {}
         worker_metadata = []
         native_paths: set[str] = set()
@@ -402,9 +497,11 @@ class _ExecutionCoverage:
                 raise ValueError(f"worker coverage failed: {worker}:\n" + "\n".join(receipt["errors"]))
             if receipt["worker"] != worker or receipt["pytest_exitstatus"] not in (0, 1):
                 raise ValueError(f"invalid worker receipt: {worker}")
+            checks.update(receipt['checks'])
             if receipt["functional"]:
-                database.merge(CoverageDatabase.from_dict(
-                    read_checked(receipt["functional"], root, compressed=True)))
+                data = read_checked(receipt["functional"], root, compressed=True)
+                database.merge(CoverageDatabase.from_dict(data))
+                case_hits.update(data['case_hits'])
             worker_builds: set[str] = set()
             for row in receipt["native"]:
                 artifact = row["artifact"]
@@ -433,10 +530,28 @@ class _ExecutionCoverage:
                 name = f"{name} ({key})"
             rtl_coverage.append(from_verilator_dat(target, name=name))
             native_datasets.append((name, target))
+        if self.collection is None or set(self.reports) != set(self.collection):
+            raise ValueError("reported tests differ from collected tests")
+        cases = []
+        for nodeid, phases in sorted(self.reports.items()):
+            status = case_status(phases)
+            if status == 'INCOMPLETE':
+                raise ValueError("one or more tests did not finish every execution phase")
+            detail = ' · '.join(f"{phase}: {row['message']}" for phase, row in phases.items()
+                                if 'message' in row)
+            if status == 'UNCERTAIN':
+                detail = ' · '.join(phases['call']['uncertain'].values())
+            elif status in ('XFAIL', 'XPASS'):
+                detail = next((row['wasxfail'] for row in phases.values() if row['wasxfail']), detail)
+            cases.append(dict(nodeid=nodeid, status=status, detail=detail,
+                              checks=checks.get(nodeid, []),
+                              duration=sum(row['duration'] for row in phases.values()), hits=case_hits.get(nodeid, [])))
         functional = database.report() if database.groups else None
+        trace = Trace(functional, cases)
         if self.export_json and functional:
-            artifacts.append(dict(kind="functional", **write(self.root / "functional-coverage.json", functional)))
-        if functional or rtl_coverage:
+            artifacts.append(dict(kind="functional", **write(self.root / "functional-coverage.json",
+                                                              dict(functional, test_cases=cases))))
+        if functional or rtl_coverage or cases:
             report = self.root / "coverage.html"
             coverview_section = ""
             coverview_pages = []
@@ -454,15 +569,11 @@ class _ExecutionCoverage:
                 )
                 artifacts.extend(dict(kind="coverview", **fingerprint(page)) for page in coverview_pages)
             model = build_unified_coverage_model(functional=functional, line_coverage=(), rtl_coverage=rtl_coverage,
-                title=f"Toffee coverage (test exit status {int(session.exitstatus)})")
+                test_cases=cases, verification_plan=self.plan,
+                title=f"Toffee Verification Report (test exit status {int(session.exitstatus)})")
             _render_unified_coverage_html(model, report, coverview_section=coverview_section,
-                                          has_coverview=bool(coverview_pages))
+                                          has_coverview=bool(coverview_pages), trace=trace)
             artifacts.append(dict(kind="html", **fingerprint(report)))
-        counts = Counter(case_status(phases) for phases in self.reports.values())
-        if self.collection is None or set(self.reports) != set(self.collection):
-            raise ValueError("reported tests differ from collected tests")
-        if counts["INCOMPLETE"]:
-            raise ValueError("one or more tests did not finish every execution phase")
         uncertain = [dict(nodeid=nodeid, **phases["call"]["uncertain"])
                      for nodeid, phases in sorted(self.reports.items())
                      if case_status(phases) == "UNCERTAIN"]
@@ -471,7 +582,8 @@ class _ExecutionCoverage:
             pytest_exitstatus=int(session.exitstatus))
         manifest = dict(format="xreactor-execution", version=1, state="committed",
             finished_at=datetime.now(timezone.utc).isoformat(), pytest_exitstatus=int(session.exitstatus),
-            tests=dict(counts), uncertain=uncertain, workers=worker_metadata, coverage_complete=True,
+            verification=trace.snapshot, tests=trace.snapshot['tests'], uncertain=uncertain,
+            workers=worker_metadata, coverage_complete=trace.snapshot['complete'],
             functional_groups=len(database.groups), artifacts=artifacts, coverview_enabled=self.coverview_enabled,
             keep_coverage_inputs=self.keep, cleanup_complete=False)
         write(self.root / "manifest.json", manifest)

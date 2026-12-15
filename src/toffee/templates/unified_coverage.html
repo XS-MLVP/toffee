@@ -7,15 +7,16 @@
   <style>@@SITE_CSS@@
   @@NAV_CSS@@
   </style>
-  <noscript><style>#functional:target, #line:target, #line:has(:target) { display: block !important; }</style></noscript>
+  <noscript><style>.report-view:target, #line:has(:target) { display: block !important; }</style></noscript>
 </head>
-<body data-single-report data-coverage-page-size="@@PAGE_SIZE@@"><header><nav aria-label="Coverage sections">
-  <a href="#overview" aria-current="page">Overview</a>
-  <a href="#functional">Functional</a>
-  <a href="#line">RTL &amp; line</a>
-</nav></header><main>
+<body data-single-report data-coverage-page-size="@@PAGE_SIZE@@">@@HEADER@@<main>
   <section id="overview" class="report-view"><h1 tabindex="-1">@@TITLE@@</h1><p class="muted">Generated @@GENERATED@@</p>@@OVERVIEW@@</section>
-  <section id="functional" class="report-view" hidden><h1 tabindex="-1">Functional coverage</h1>@@FUNCTIONAL_INDEX@@</section>
+  <section id="cases" class="report-view" hidden><h1 tabindex="-1">By test</h1>@@CASES@@</section>
+  <section id="points" class="report-view" hidden><h1 tabindex="-1">By function</h1>@@POINTS@@</section>
+  <section id="functional" class="report-view" hidden><h1 tabindex="-1">Coverage model</h1>@@FUNCTIONAL_INDEX@@</section>
+  <section id="matrix" class="report-view" hidden><h1 tabindex="-1">Coverage lookup</h1>@@MATRIX@@</section>
+  <section id="gaps" class="report-view" hidden><h1 tabindex="-1">Bin evidence gaps</h1>@@GAPS@@</section>
+  <section id="plan" class="report-view" hidden><h1 tabindex="-1">Verification plan</h1>@@PLAN@@</section>
   <section id="line" class="report-view" hidden><h1 tabindex="-1">RTL &amp; line coverage</h1>@@RTL_SUMMARY@@@@LCOV_SUMMARY@@</section>
   <section id="detail" class="report-view" hidden></section>
 </main>

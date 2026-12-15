@@ -31,6 +31,7 @@ from toffee import (
     Agent,
     AnyOf,
     Bin,
+    Bundle,
     CheckContext,
     CoverageDatabase,
     CoverGroupDef,
@@ -150,12 +151,15 @@ class CacheInterfaces:
 
 
 def bind_cache_interfaces(dut) -> CacheInterfaces:
-    if not hasattr(dut, "signal_tree"):
-        raise RuntimeError(
-            "complete Cache interface binding requires generated signal_tree"
-        )
-
     def bind(path, prefix: str, role: Role, name: str) -> ReadyValid:
+        if not hasattr(dut, "signal_tree"):
+            # Picker 3 exposes these flat Cache payloads as XPort subports.
+            fields = getattr(dut, f"{prefix}_bits").GetKeys()
+            return ReadyValid(
+                clock=dut.clock, ready=getattr(dut, f"{prefix}_ready"),
+                valid=getattr(dut, f"{prefix}_valid"), role=role, name=name,
+                bits=Bundle({field: getattr(dut, f"{prefix}_bits_{field}") for field in fields}),
+            )
         node = dut.signal_tree
         for part in path:
             node = node[part]
@@ -1134,7 +1138,7 @@ def prepare_dut(dut):
     return clock
 
 
-async def main(seed: int, random_ops: int, *, allow_known_bugs: bool, artifacts: Path) -> None:
+async def main(seed: int, random_ops: int, *, allow_known_bugs: bool, artifacts: Path, register_dut=None) -> None:
     if random_ops < 0:
         raise ValueError("random_ops must be nonnegative")
     artifacts = artifacts.resolve()
@@ -1143,6 +1147,9 @@ async def main(seed: int, random_ops: int, *, allow_known_bugs: bool, artifacts:
     backend = None
     metadata = {"seed": seed, "random_ops": random_ops, "state": "running"}
     try:
+        if register_dut is not None:
+            # This campaign owns the DUT and calls Finish() before pytest teardown.
+            register_dut(dut)
         clock = prepare_dut(dut)
         backend = XCommClockBackend(clock)
         interfaces = bind_cache_interfaces(dut)

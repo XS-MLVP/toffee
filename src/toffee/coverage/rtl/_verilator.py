@@ -76,11 +76,18 @@ def from_verilator_dat(path: str | Path, *, name: str) -> dict[str, Any]:
     """Count raw point types and project executable code spans onto source lines."""
     totals: Counter[str] = Counter()
     hits: Counter[str] = Counter()
+    native: dict[str, list[int]] = {}
     lines: dict[bytes, Counter[int]] = defaultdict(Counter)
     hit_lines: dict[bytes, Counter[int]] = defaultdict(Counter)
     unmapped = False
     for key, count in point_counts(Path(path)).items():
         fields = point_fields(key)
+        # --report summary tallies the explicit type, not the page prefix
+        # or the number of lines in S. Older DATs have no type at all.
+        label = (fields.get(b't') or b'point').decode('utf-8', errors='replace')
+        row = native.setdefault(label, [0, 0])
+        row[0] += count > 0
+        row[1] += 1
         raw_type = point_type(fields)
         kind = _DAT_KINDS.get(raw_type)
         if kind is None:
@@ -103,5 +110,8 @@ def from_verilator_dat(path: str | Path, *, name: str) -> dict[str, Any]:
     if lines and not unmapped:
         metrics["line"] = metric(sum(map(_count_lines, hit_lines.values())), sum(map(_count_lines, lines.values())),
                                  "verilator.dat: distinct source lines from line and branch spans; any hit")
-    return dataset(name, "verilator", "verilator-dat",
-                   "All points in the supplied DAT, including any recorded FSM reset transitions", metrics)
+    result = dataset(name, "verilator", "verilator-dat",
+                     "All points in the supplied DAT, including any recorded FSM reset transitions", metrics)
+    result['native_summary'] = {label: {'covered': hit, 'total': total}
+                                for label, (hit, total) in sorted(native.items())}
+    return result

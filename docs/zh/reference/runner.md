@@ -19,6 +19,7 @@ python3 -m toffee run [Toffee 选项] [pytest 参数]
 | `--output PATH` | `output/toffee-<UTC 时间>-<随机标识>` | 结果目录，必须尚不存在 |
 | `--keep-coverage-inputs` | 关闭 | 成功汇总后保留各进程中间输入和原始导出 |
 | `--export-coverage-json` | 关闭 | 有功能覆盖数据时，额外保存最终合并的 JSON |
+| `--verification-plan PATH` | 无 | 关联 JSON 中的需求、测试、覆盖项和检查，见[运行指南](../guides/runner.md) |
 | `--native-coverage-tool PATH` | 未指定 | 显式选择 Verilator 覆盖率处理器；否则优先使用构建 provenance 路径，再查 PATH |
 | `--no-coverview` | 关闭 | 跳过 Coverview 页面，保留覆盖率摘要和原始 DAT |
 | `--coverview-source-root DIR` | pytest 根目录 | 允许 Coverview 嵌入 RTL 源码的目录 |

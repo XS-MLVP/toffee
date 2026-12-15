@@ -1,0 +1,28 @@
+{
+  "requirements": [
+    {
+      "id": "CPU-PATHS",
+      "title": "Read and write through hit, miss and MMIO paths",
+      "coverage": [{"group": "cache.cpu", "cross": "operation_x_path"}],
+      "checks": ["cache.read-data", "cache.checked-reads", "cache.memory-snapshots"]
+    },
+    {
+      "id": "PROBE",
+      "title": "Probe clean, dirty and absent cache lines under backpressure",
+      "coverage": [{"group": "cache.coherence", "cross": "state_x_stalled"}],
+      "checks": ["cache.coherence", "cache.probe-lengths"]
+    },
+    {
+      "id": "REFILL",
+      "title": "Accept another CPU request while refill is in progress",
+      "tests": ["examples/integration/cache/test_cache_internal.py::test_cpu_request_overlaps_remaining_refill"],
+      "coverage": [{"group": "CACHE-INT-PIPE-RETIRE", "point": "scenario", "bins": ["early_response", "final_refill"]}],
+      "checks": ["cache.early-refill-overlap"]
+    },
+    {
+      "id": "RESET",
+      "title": "Discard in-flight requests on reset",
+      "coverage": [{"group": "CACHE-INT-RESET-CONTROL", "point": "scenario", "bins": ["refill", "writeback", "release"]}]
+    }
+  ]
+}

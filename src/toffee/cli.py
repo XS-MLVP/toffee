@@ -32,6 +32,7 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--output", type=Path)
     run.add_argument("--keep-coverage-inputs", action="store_true")
     run.add_argument("--export-coverage-json", action="store_true")
+    run.add_argument('--verification-plan', type=Path, help='JSON requirement and check bindings')
     run.add_argument("--native-coverage-tool", help="override the Verilator coverage processor")
     run.add_argument("--no-coverview", action="store_true", help="skip the Verilator source coverage pages")
     run.add_argument("--coverview-source-root", type=Path, metavar="DIR",
@@ -96,6 +97,8 @@ def main(argv: list[str] | None = None) -> int:
             command.append("--toffee-keep-coverage-inputs")
         if args.export_coverage_json:
             command.append("--toffee-export-coverage-json")
+        if args.verification_plan:
+            command.append(f'--toffee-verification-plan={args.verification_plan.resolve()}')
         if args.native_coverage_tool:
             command.append(f"--toffee-native-coverage-tool={args.native_coverage_tool}")
         if args.no_coverview:

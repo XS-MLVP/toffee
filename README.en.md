@@ -89,9 +89,37 @@ Use `toffee run` to execute larger regressions in parallel and aggregate coverag
 toffee run examples/getting_started --workers 4
 ```
 
-The terminal prints the run's artifact directory, including `coverage.html` when coverage data
-exists. Replace the example path with your project's test directory. See the
+The terminal prints the run's artifact directory. Open `coverage.html` for test results, coverage
+and links between tests and points. Replace the example path with your project's test directory. See the
 [regression guide](https://github.com/XS-MLVP/toffee/blob/main/docs/en/guides/runner.md) for options.
+
+## Explore a real Cache RTL report
+
+One report covers one regression. This example runs Picker's `Cache.v` with 64 random seeds and eight
+directed cases. All 72 tests passed, yet 83 bins remained unhit. The rings show the pass rate,
+weighted functional coverage and source-line coverage. The bars below show recorded checks,
+passing-only coverage, goal attainment and Verilator's native point counts.
+
+![Cache RTL report: 72 tests passed, 74.62% functional coverage and 83 unhit bins](https://raw.githubusercontent.com/XS-MLVP/toffee/main/.github/assets/cache-report.png)
+
+**Reproduce it**: install `.[test]` as above. Use a built Picker 3 checkout, Verilator, a C++ toolchain
+and compatible SWIG and xcomm bindings. From the repository root, choose a fresh output directory:
+
+```bash
+export PICKER_ROOT=/path/to/picker
+CACHE_WORKERS=12 bash examples/integration/cache/run_report.sh output/cache-report
+```
+
+Open `output/cache-report/run/coverage.html`. To find **which test covered reset during writeback**:
+
+1. In **By function**, search for `CACHE-INT-RESET-CONTROL`, select the **Cases** count and check **Unique only**.
+2. Select the `[writeback]` cell, follow `writeback` and expand **Test cases** or **Show evidence**.
+3. For the reverse lookup, select **Items hit** in **By test**. Review requirements and checks in
+   **Plan & checks**, find missing scenarios in **Bin gaps** and inspect source in **RTL coverage → First uncovered line**.
+
+[Watch the lookup](https://github.com/XS-MLVP/toffee/blob/main/.github/assets/cache-lookup.gif) ·
+[Build and run script](https://github.com/XS-MLVP/toffee/blob/main/examples/integration/cache/run_report.sh) ·
+[Read coverage metrics and rebuild the report](https://github.com/XS-MLVP/toffee/blob/main/docs/en/guides/coverage.md)
 
 ## Documentation
 

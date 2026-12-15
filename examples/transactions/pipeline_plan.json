@@ -1,0 +1,20 @@
+{
+  "requirements": [
+    {
+      "id": "PIPE-TAGS",
+      "title": "Observe all response tags",
+      "description": "Run both request sequences and compare the returned data with the pipeline model.",
+      "tests": [
+        "examples/transactions/test_pipeline_coverage.py::test_responses[first]",
+        "examples/transactions/test_pipeline_coverage.py::test_responses[second]"
+      ],
+      "coverage": [{"group": "pipeline.output", "point": "tag"}],
+      "checks": ["pipeline-port"]
+    },
+    {
+      "id": "PIPE-SHARED",
+      "title": "Exercise the shared tag",
+      "coverage": [{"group": "pipeline.output", "point": "tag", "bins": ["2"]}]
+    }
+  ]
+}

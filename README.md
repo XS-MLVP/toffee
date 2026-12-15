@@ -80,8 +80,34 @@ python3 -m pytest -q examples/getting_started/test_accumulator.py::test_one_inpu
 toffee run examples/getting_started --workers 4
 ```
 
-终端会显示本次运行的产物目录；有覆盖数据时会生成 `coverage.html`。
+终端会显示本次运行的产物目录；打开 `coverage.html` 查看用例结果、覆盖率和关联的功能点。
 将示例路径换成项目测试目录即可运行自己的回归，更多选项见[回归运行指南](https://github.com/XS-MLVP/toffee/blob/main/docs/zh/guides/runner.md)。
+
+## 读一份真实 Cache RTL 验证报告
+
+一份报告对应一次回归。下图来自 Picker 的 `Cache.v`，同一轮包含 64 个随机种子和 8 个定向用例。
+72 条用例全部通过，但仍有 83 个 bin 未命中。三个环分别显示通过率、加权功能覆盖率和源码行覆盖率；
+下方的数据条可用来对照仅通过用例的覆盖率、检查结果和 Verilator 各类原生点。
+
+![Cache RTL 单轮验证报告：72 条用例通过，功能覆盖率 74.62%，83 个 bin 未命中](https://raw.githubusercontent.com/XS-MLVP/toffee/main/.github/assets/cache-report.png)
+
+**复现**：先按上面的步骤安装 `.[test]`，准备已构建的 Picker 3、Verilator、C++ 工具链及匹配的
+SWIG 和 xcomm 绑定。在仓库根目录执行，使用新的输出目录：
+
+```bash
+export PICKER_ROOT=/path/to/picker
+CACHE_WORKERS=12 bash examples/integration/cache/run_report.sh output/cache-report
+```
+
+打开 `output/cache-report/run/coverage.html`，试着查一下**谁覆盖了写回期间复位**：
+
+1. 点首页 **By function**，搜索 `CACHE-INT-RESET-CONTROL`，点 **Cases** 数量，勾选 **Unique only**。
+2. 点 `[writeback]` 列的格子，选择 `writeback`，展开 **Test cases** 或 **Show evidence**。
+3. 从 **By test** 点用例的 **Items hit** 数量可反向查询。**Plan & checks** 展示需求及检查；
+   从 **Bin gaps** 查未命中的场景，从 **RTL coverage → First uncovered line** 打开源码。
+
+[查看操作动图](https://github.com/XS-MLVP/toffee/blob/main/.github/assets/cache-lookup.gif) ·
+[构建、运行、核对原生计数与重建报告](https://github.com/XS-MLVP/toffee/blob/main/examples/integration/cache/README.md)
 
 ## 文档
 

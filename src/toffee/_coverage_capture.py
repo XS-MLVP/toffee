@@ -14,6 +14,12 @@ def register(group: Any) -> None:
         sink.register(group)
 
 
+def record_check(name: str, passed: bool, message: str = '') -> None:
+    sink = _sink.get()
+    if sink is not None and hasattr(sink, 'record_check'):
+        sink.record_check(name, passed, message)
+
+
 @contextmanager
 def capture(sink: Any):
     token = _sink.set(sink)

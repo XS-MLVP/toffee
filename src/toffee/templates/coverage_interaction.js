@@ -3,6 +3,7 @@ const CoverageTables = (() => {
   const pageSize = Number(document.body.dataset.coveragePageSize);
   const mounted = new WeakSet();
   const states = new Map();
+  const filters = new WeakMap();
   function mount(region, records, renderRow, view = 'site') {
     if (mounted.has(region)) return;
     mounted.add(region);
@@ -98,6 +99,30 @@ const CoverageTables = (() => {
       else filter(true);
     });
     mode.addEventListener('change', () => filter(true));
+    filters.set(region, (status, bin) => {
+      if (bin != null && region.dataset.coverageFilter === 'bins') {
+        // Tail rows are still inert markup. Compare the encoded ID without
+        // materializing any of those rows until their page is selected.
+        const encoded = encodeURIComponent(bin).replace(/[!'()*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+        const idx = index.findIndex(([, , row]) => {
+          if (typeof row === 'string') return row.includes(`data-bin-id="${encoded}"`);
+          return row.data ? row.data[0] === bin : row.querySelector('[data-bin-id]')?.dataset.binId === encoded;
+        });
+        if (idx === -1) return;
+        query.value = '';
+        mode.value = 'all';
+        page = Math.floor(idx / pageSize) + 1;
+        filter(false);
+        const row = body.rows[idx % pageSize];
+        for (const other of body.rows) other.classList.toggle('target-bin', row === other);
+        row.scrollIntoView({block: 'center'});
+        return;
+      }
+      if (![...mode.options].some(option => option.value === status)) return;
+      query.value = '';
+      mode.value = status;
+      filter(true);
+    });
     function go(value) {
       page = value;
       draw();
@@ -122,8 +147,16 @@ const CoverageTables = (() => {
       } else mount(region, null, null, view);
     }
   }
+  function apply(root, params) {
+    const status = params.get('status');
+    if (!status && !params.has('bin')) return;
+    for (const region of root.querySelectorAll('[data-coverage-filter]')) filters.get(region)?.(status, params.get('bin'));
+  }
   if (!document.querySelector('[data-single-report]')) {
     scan(document);
+    const route = () => apply(document, new URLSearchParams(location.hash.slice(1)));
+    window.addEventListener('hashchange', route);
+    route();
   }
-  return {mount, scan};
+  return {mount, scan, apply};
 })();

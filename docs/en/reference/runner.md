@@ -19,6 +19,7 @@ The entry points are equivalent. Execution requires pytest; multiple workers als
 | `--output PATH` | `output/toffee-<UTC time>-<random ID>` | Results directory; must not exist |
 | `--keep-coverage-inputs` | Off | Retain per-process intermediate inputs and raw exports after successful aggregation |
 | `--export-coverage-json` | Off | Also save merged JSON when functional coverage exists |
+| `--verification-plan PATH` | None | Link JSON requirements, tests, coverage items and checks; see the [runner guide](../guides/runner.md) |
 | `--native-coverage-tool PATH` | Unspecified | Select the Verilator coverage processor explicitly; otherwise prefer the build provenance path, then PATH |
 | `--no-coverview` | Off | Skip Coverview pages and keep the coverage summary and raw DAT |
 | `--coverview-source-root DIR` | pytest root directory | Directory from which Coverview may embed RTL source files |

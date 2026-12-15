@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -55,7 +56,18 @@ def test_parallel_counts_and_provenance_match_serial_without_case_exports(tmp_pa
         assert len(manifest["workers"]) == workers
         assert not (output / "_workers").exists()
         assert sorted(p.name for p in output.iterdir()) == ["coverage.html", "functional-coverage.json", "manifest.json"]
-        group, = json.loads((output / "functional-coverage.json").read_text())["groups"]
+        export = json.loads((output / "functional-coverage.json").read_text())
+        group, = export["groups"]
+        assert len(export['test_cases']) == 12
+        for case in export['test_cases']:
+            value = int(case['nodeid'].split('[')[-1][:-1])
+            assert case['status'] == 'PASS'
+            assert len(case['hits']) == 3
+            for origin, kind, name, bin_id, hits in case['hits']:
+                assert group['origins'][origin]['run_id'] == f'case-{value}'
+                assert hits == 1
+                if kind == 'crosses':
+                    assert name == 'ab' and json.loads(bin_id) == ['one' if value % 2 else 'zero', 'zero']
         assert group["samples"] == 12
         assert len(group["origins"]) == 12
         assert len(group["crosses"][0]["counts"]) == 4
@@ -135,6 +147,65 @@ def test_group(group, n):
     group, = json.loads((output / "functional-coverage.json").read_text())["groups"]
     assert group["samples"] == 5
     assert len(group["origins"]) == 2
+
+
+def test_case_trace_follows_shared_group_deltas_resets_and_final_verdicts(tmp_path):
+    from toffee import generate_unified_coverage_site
+
+    text = '''
+import pytest
+from toffee import Bin, CoverGroupDef, CoverPointDef
+definition = CoverGroupDef('queue', (CoverPointDef('state', {'full': Bin.values(1, at_least=3),
+                                                           'empty': Bin.values(0)}),))
+group = definition.instantiate('dut')
+def test_old(): group.sample({'state': 0})
+def test_new():
+    group.reset()
+    group.sample({'state': 1})
+def test_wrong():
+    group.sample({'state': 1})
+    group.sample({'state': 1})
+    assert False, 'unexpected <full>'
+@pytest.fixture
+def broken():
+    yield
+    raise ValueError('fixture failed')
+def test_error(broken): pass
+@pytest.mark.uncertain(reason='needs review')
+def test_partial(): pass
+@pytest.mark.skip(reason='unavailable')
+def test_skipped(): pass
+'''
+    output, _ = run_cli(tmp_path, text, options=('--export-coverage-json',), expected=1)
+    document = (output / 'coverage.html').read_text()
+    assert '2 / 6 passed' in document and 'Pass rate: 33.3%' in document
+    assert 'unexpected &lt;full&gt;' in document and 'unexpected <full>' not in document
+    model = json.loads(re.search(r'<script id="coverage-data" type="application/json">(.*?)</script>', document, re.S)[1])
+    cases = {row['nodeid'].split('::')[-1]: row for row in model['test_cases']}
+    assert {name: case['status'] for name, case in cases.items()} == {
+        'test_old': 'PASS', 'test_new': 'PASS', 'test_wrong': 'FAIL', 'test_partial': 'UNCERTAIN',
+        'test_skipped': 'SKIP', 'test_error': 'ERROR',
+    }
+    assert cases['test_error']['detail'].startswith('teardown:')
+    assert cases['test_partial']['detail'] == 'needs review'
+    assert all(not case['hits'] for name, case in cases.items() if name not in ('test_new', 'test_wrong'))
+    for name, count in [('test_new', 1), ('test_wrong', 2)]:
+        hit, = cases[name]['hits']
+        assert hit[1:] == ['points', 'state', 'full', count]
+
+    site = tmp_path / 'site'
+    generate_unified_coverage_site(functional_paths=[output / 'functional-coverage.json'], output_dir=site)
+    point, = site.glob('functional/groups/*/points/*.html')
+    page = point.read_text()
+    assert 'test_old' not in page and 'Test cases (2)' in page
+    assert '2 / 6 passed' in (site / 'index.html').read_text()
+    links = set(re.findall(r'<a href="([^"]+cases/\d+\.html)">(test_user.py::[^<]+)</a>', page))
+    assert {nodeid for _, nodeid in links} == {'test_user.py::test_new', 'test_user.py::test_wrong'}
+    for href, nodeid in links:
+        case_page = (point.parent / href).resolve()
+        assert nodeid in case_page.read_text()
+        back = re.search(r'<a href="([^"]+points/[^"]+\.html)">state</a>', case_page.read_text())[1]
+        assert (case_page.parent / back).resolve() == point
 
 
 def test_worker_crash_keeps_uncommitted_inputs_and_fails(tmp_path):
@@ -305,3 +376,6 @@ def test_skip(): pass
     assert manifest['state'] == 'committed'
     assert manifest['pytest_exitstatus'] == 1
     assert manifest['tests'] == {'XFAIL': 1, 'XPASS': 1, 'SKIP': 1}
+    report = (output / 'coverage.html').read_text()
+    assert '0 / 3 passed' in report
+    assert all(f'option value="{status}"' in report for status in manifest['tests'])

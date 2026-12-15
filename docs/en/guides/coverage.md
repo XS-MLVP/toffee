@@ -387,6 +387,14 @@ per-file and per-line RTL coverage in the bundled Coverview viewer, and navigati
 and line coverage. See the full
 [functional_coverage.py example](https://github.com/XS-MLVP/toffee/blob/main/examples/coverage/functional_coverage.py).
 
+Rebuilding `--site` or `--output` from the `functional-coverage.json` exported by
+`toffee run --export-coverage-json` preserves [test results and links in both directions](runner.md).
+Use a runner export as the only `--functional` input: it already combines all workers in one execution.
+Repeat `--functional` only for raw coverage shards belonging to the same execution.
+Plain `CoverageDatabase` files can link observations to `run_metadata.nodeid` or `run_metadata.test`.
+Without pytest verdicts these sources show as `UNKNOWN` and are excluded from the pass rate.
+Anonymous samples retain their run evidence.
+
 ### Summarize existing RTL coverage data
 
 `toffee-coverage-report` can normalize existing simulator artifacts into **one RTL summary JSON,
@@ -410,7 +418,10 @@ toffee-coverage-report \
   source spans. Each file and line location counts once and is covered if any contributing counter
   is positive. A covered line can still have uncovered branch outcomes. Branch, toggle, expression,
   and FSM points are reported separately; toggle, expression, and FSM points do not count toward
-  source lines. The positive-counter rule may differ from `verilator_coverage`'s display threshold.
+  source lines. `native_summary` counts nonzero points by raw `t` type for comparison with the
+  nonempty types of `verilator_coverage --report summary`. Native `line` counts instrumentation points;
+  `metrics.line` and Coverview count projected source lines. Untyped records appear as `point` in the
+  native summary; normalized metrics infer legacy types from `page`.
 - `--vcs-json` reads the Picker `coverage/coverage` query's schema-v1 JSON. For example, query
   `--database DUT.vdb --kind line --kind branch --kind toggle --kind condition --kind fsm`.
   The query counts statements as `line` and counts transitions as `fsm`. Its uncovered list
@@ -432,7 +443,8 @@ The JSON is a summary, not a per-point export. `--line-coverage` still accepts L
 
 ### Investigate gaps from the overview
 
-**Functional** and **RTL & line** are separate top-level sections. **Review functional gaps**
+**Functional verification** shows this run by test or by coverage item. Select a linked count to look up
+contributions in either direction. **RTL coverage** is separate. **Review functional gaps**
 opens the covergroup directory; follow a group to its points or crosses, then to the bins.
 Search covers the entire current list, not just the displayed page. Large lists show 50 rows
 at a time and let you jump to a page. Bin filters distinguish zero hits, hits below the
@@ -475,7 +487,7 @@ The option can be repeated; the longest matching prefix wins. Use source files f
 revision as the simulation. If no source directory is supplied or a file is unavailable or outside
 those directories, the viewer still shows coverage counts with locations but omits the source text.
 
-Go to **RTL & line → Verilator source coverage** and open Coverview or **First uncovered line**.
+Go to **RTL coverage → Verilator source coverage** and open Coverview or **First uncovered line**.
 Each `--verilator-dat` input with source locations gets one offline viewer page. Source-line coverage
 uses the same projection from line and branch records as the Toffee summary. Branch outcomes,
 toggle, expression, FSM states, and transitions are shown separately. Points with no source location may be counted in the
